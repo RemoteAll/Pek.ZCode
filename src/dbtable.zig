@@ -317,6 +317,23 @@ pub const TableRef = struct {
         return self.deleteInner(s, filter, null);
     }
 
+    /// 按主键删除单行（**内部自动构造 `主键 = ?` 条件**）。
+    ///
+    /// ★ 必读：`deleteOne(s, filter, pk)` 的 `pk` **只用于缓存失效，不进 SQL** ——
+    /// `filter` 传 `null` 就是 `DELETE FROM <表>`（无 WHERE，清空全表）。
+    /// 想「按 Id 删一行」必须用本方法（或用 `delete` 并自己给 `Where`）。
+    /// 2026-11-28 实测踩坑：`Menu/delMenu` 用 `deleteOne(&s, null, id)` 删一条菜单，
+    /// 结果 23 条内置菜单全被清空，且因为返回行数 > 0 还提示「删除成功」。
+    pub fn deleteByPk(self: *const TableRef, s: *Session, pk: i64) !usize {
+        const pks = try self.table.primaryKeys(self.gpa);
+        defer self.gpa.free(pks);
+        if (pks.len == 0) return error.NoPrimaryKey;
+        var where = Where.init(self.gpa);
+        defer where.deinit();
+        _ = try where.eq(self.table.effectiveColumnName(pks[0]), .{ .int = pk });
+        return self.deleteInner(s, &where, pk);
+    }
+
     /// 单行删除（知道主键）：缓存**精确失效**该行。
     pub fn deleteOne(self: *const TableRef, s: *Session, filter: ?*const Where, pk: i64) !usize {
         return self.deleteInner(s, filter, pk);
