@@ -1209,12 +1209,15 @@ pub const Dal = struct {
         }
 
         if (opts.provider != self.opts.provider) {
-            std.debug.print(
-                "[zcode] 附加连接 {s} 的方言 {s} 与主库 {s} 不一致，拒绝挂载\n",
+            // 一个 Dal 只按一种方言生成 SQL，跨方言会写出语法错误的语句 —— 明确拒绝，
+            // 并给出两条可执行处置（比「静默连上、报语法错」安全）。
+            std.log.warn(
+                "[zcode] 拒绝挂载连接 {s}：方言 {s} 与主库 {s} 不一致。" ++
+                    "一个 Dal 只能单方言；跨库不同方言请分开部署/分进程，或让该连接用 MapTo=<同方言连接名> 指过去",
                 .{ name, @tagName(opts.provider), @tagName(self.opts.provider) },
             );
             opts.deinit(self.gpa);
-            return error.Unsupported;
+            return error.DialectMismatch;
         }
 
         try self.putConnection(name, opts);
@@ -1265,6 +1268,59 @@ pub const Dal = struct {
         }
         return out;
     }
+
+
+/// 该连接下的**模型表名**（`conn_name` 为空/等于主连接名 = 主连接；大小写不敏感）。
+/// 备份 / 迁移 / 连接面板都要「按连接取表」，原先各项目各写一份 → 下沉到这里。
+/// 只做**模型层过滤**、不碰连接：调用方需要读写时自己 `dal.table(name)` 取引用。
+pub fn tableNamesOfConn(self: *Dal, alloc: std.mem.Allocator, conn_name: []const u8) ![][]const u8 {
+    var list: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer list.deinit(alloc);
+
+    const want = std.mem.trim(u8, conn_name, " \t\r\n");
+    const main_name = self.main_name;
+    const want_main = want.len == 0 or std.ascii.eqlIgnoreCase(want, main_name) or std.ascii.eqlIgnoreCase(want, "main");
+
+    for (self.model.tables) |tb| {
+        const conn = if (tb.conn_name) |v| std.mem.trim(u8, v, " \t\r\n") else "";
+        const is_main_table = conn.len == 0 or std.ascii.eqlIgnoreCase(conn, main_name);
+        if (want_main) {
+            if (!is_main_table) continue;
+        } else if (!std.ascii.eqlIgnoreCase(conn, want)) continue;
+        try list.append(alloc, tb.name);
+    }
+    return list.toOwnedSlice(alloc);
+}
+
+test "tableNamesOfConn：按连接过滤（主连接 / 指定连接 / 大小写不敏感）" {
+    const a = std.testing.allocator;
+    const xml =
+        \\<EntityModel>
+        \\  <Tables>
+        \\    <Table Name="A" TableName="A"><Columns><Column Name="Id" DataType="Int32" Identity="true" PrimaryKey="true"/></Columns></Table>
+        \\    <Table Name="B" TableName="B" ConnName="Membership"><Columns><Column Name="Id" DataType="Int32" Identity="true" PrimaryKey="true"/></Columns></Table>
+        \\  </Tables>
+        \\</EntityModel>
+    ;
+    const m = try EntityModel.parse(a, xml);
+    var d = try Dal.initWithModel(a, "Data Source=:memory:;Provider=SQLite", m);
+    defer d.deinit();
+
+    const mains = try d.tableNamesOfConn(a, "");
+    defer a.free(mains);
+    try std.testing.expectEqual(@as(usize, 1), mains.len);
+    try std.testing.expectEqualStrings("A", mains[0]);
+
+    const members = try d.tableNamesOfConn(a, " membership ");
+    defer a.free(members);
+    try std.testing.expectEqual(@as(usize, 1), members.len);
+    try std.testing.expectEqualStrings("B", members[0]);
+
+    // 主库名（默认 DH）等价于「不指定连接」
+    const by_main = try d.tableNamesOfConn(a, "DH");
+    defer a.free(by_main);
+    try std.testing.expectEqual(@as(usize, 1), by_main.len);
+}
 
     pub fn connectionCount(self: *const Dal) usize {
         return self.connections.items.len;

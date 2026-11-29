@@ -172,3 +172,49 @@ test "unsafeField：分号注入被拦" {
     try std.testing.expect(unsafeField(.{ .provider = "MySQL", .server = "h", .database = "d", .user = "u", .password = "a;AllowLoadLocalInfile=true" }) != null);
     try std.testing.expect(unsafeField(.{ .provider = "MySQL", .server = "h", .database = "d", .user = "u", .password = "ok" }) == null);
 }
+
+/// 连接串脱敏：把账号/口令的值替换成 `***`（日志、面板展示用，**不改变键名与其它段**）。
+/// 各项目原先各写一份 → 下沉到这里。
+pub fn sanitizeConnectionString(alloc: std.mem.Allocator, conn_str: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var rest = conn_str;
+    while (rest.len > 0) {
+        const end = std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
+        const pair = rest[0..end];
+        if (std.mem.indexOfScalar(u8, pair, '=')) |eq| {
+            const key = std.mem.trim(u8, pair[0..eq], " \t");
+            if (isSecretKey(key)) {
+                try out.appendSlice(alloc, pair[0..eq]);
+                try out.appendSlice(alloc, "=***");
+            } else {
+                try out.appendSlice(alloc, pair);
+            }
+        } else {
+            try out.appendSlice(alloc, pair);
+        }
+        if (end < rest.len) try out.append(alloc, ';');
+        rest = if (end < rest.len) rest[end + 1 ..] else "";
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// 该键的值是否属于敏感信息（口令 / 账号）。
+fn isSecretKey(key: []const u8) bool {
+    const secrets = [_][]const u8{ "Pwd", "Password", "Uid", "User", "UserID", "User Id", "UserId", "Username", "Token" };
+    for (secrets) |s| {
+        if (std.ascii.eqlIgnoreCase(key, s)) return true;
+    }
+    return false;
+}
+
+test "sanitizeConnectionString：口令与账号被脱敏，其余保留" {
+    const a = std.testing.allocator;
+    const raw = "Provider=MySQL;Server=10.0.0.5;Port=3306;Database=hlk;Uid=root;Pwd=secret";
+    const masked = try sanitizeConnectionString(a, raw);
+    defer a.free(masked);
+    try std.testing.expect(std.mem.indexOf(u8, masked, "secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, masked, "Uid=***") != null);
+    try std.testing.expect(std.mem.indexOf(u8, masked, "Pwd=***") != null);
+    try std.testing.expect(std.mem.indexOf(u8, masked, "Server=10.0.0.5") != null);
+}
