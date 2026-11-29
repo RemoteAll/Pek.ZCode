@@ -77,9 +77,23 @@ pub fn makeSalt(allocated: *[salt_len]u8) void {
 /// 与本档要求的 `key=MD5 / msg=盐` **正好相反**，于是「Zig 写的散列 C# 验不过」。
 /// 2026-11-23 由 `PROBE` 用例实测发现并改正；老库里的旧值由 `verify` 的历史分支兜底，
 /// 登录成功时自动升级成新口径（见 `verifyAndUpgradeAlloc`）。
+/// 口令 → MD5 的 16 字节。
+///
+/// ★ **32 位 hex 视为「已加密」**（C# `SaltPasswordProvider` 同口径）：前端会先把口令 `md5` 再提交，
+/// 这时直接取那 16 字节，**不能再 MD5 一层**。
+/// 2026-11-29 实测踩过：`ChangePassword` 先 `md5HexUpper(明文)` 再 `hashAlloc(...)`，
+/// 若这里对 hex 文本再散列，写库值 = HMAC(MD5(md5text))，而登录校验分支用 HMAC(hexBytes) →
+/// **改完密码再也登不进去**（旧密码也失效）。
+fn md5Of(password: []const u8) [16]u8 {
+    if (unhexMd5(password)) |bytes| return bytes;
+    var out: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(password, &out, .{});
+    return out;
+}
+
 pub fn digestWithSalt(out: *[28]u8, password: []const u8, salt: []const u8) void {
     var md5_bytes: [16]u8 = undefined;
-    std.crypto.hash.Md5.hash(password, &md5_bytes, .{});
+    md5_bytes = md5Of(password);
 
     var mac: [20]u8 = undefined;
     std.crypto.auth.hmac.HmacSha1.create(&mac, salt, &md5_bytes);
@@ -91,7 +105,7 @@ pub fn digestWithSalt(out: *[28]u8, password: []const u8, salt: []const u8) void
 /// 命中后由 `verifyAndUpgradeAlloc` 升级为新口径。
 pub fn digestWithSaltLegacy(out: *[28]u8, password: []const u8, salt: []const u8) void {
     var md5_bytes: [16]u8 = undefined;
-    std.crypto.hash.Md5.hash(password, &md5_bytes, .{});
+    md5_bytes = md5Of(password);
 
     var mac: [20]u8 = undefined;
     std.crypto.auth.hmac.HmacSha1.create(&mac, &md5_bytes, salt);
