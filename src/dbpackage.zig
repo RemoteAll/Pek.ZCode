@@ -55,6 +55,10 @@ pub const Options = struct {
     page_size: usize = 0,
     /// 单行失败是否继续（默认 true，与 C# `IgnoreError` 一致）
     ignore_error: bool = true,
+    /// 导入前先清空目标表（`DELETE FROM <表>`，不改结构）。
+    /// 切库场景必开：目标库可能有上次迁移的残留数据，不清就会和源库混在一起、
+    /// 主键冲突直接失败。默认 false（备份恢复惯常按主键合并）。
+    clear_first: bool = false,
 };
 
 /// 导入 / 同步结果。
@@ -173,6 +177,10 @@ pub fn importAlloc(gpa: std.mem.Allocator, s: *Session, table: TableRef, text: [
         pending.deinit(gpa);
     }
 
+    // `clear_first`：**第一批写入前**才清表（包解析失败时不会白清目标数据），
+    // 包内空表（只有 `#columns` 没有数据行）在结尾也会清一次。
+    var cleared = false;
+
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
@@ -195,6 +203,10 @@ pub fn importAlloc(gpa: std.mem.Allocator, s: *Session, table: TableRef, text: [
         try pending.append(gpa, fields);
 
         if (pending.items.len >= page_size) {
+            if (opts.clear_first and !cleared) {
+                _ = try table.delete(s, null);
+                cleared = true;
+            }
             try flushPending(gpa, s, table, &pending, opts, &result);
             result.pages += 1;
             // 本批的值已写进库，整块回收（列名不在 arena 里，安全）
@@ -202,8 +214,16 @@ pub fn importAlloc(gpa: std.mem.Allocator, s: *Session, table: TableRef, text: [
         }
     }
     if (pending.items.len > 0) {
+        if (opts.clear_first and !cleared) {
+            _ = try table.delete(s, null);
+            cleared = true;
+        }
         try flushPending(gpa, s, table, &pending, opts, &result);
         result.pages += 1;
+    }
+    // 空表（源库这张表没数据）：目标表也要清，否则切过去会残留旧行
+    if (opts.clear_first and saw_columns and !cleared) {
+        _ = try table.delete(s, null);
     }
     return result;
 }
@@ -928,6 +948,50 @@ test "数据包：zip 多表归档（含 Model.xml）往返" {
     try testing.expectEqual(@as(i64, 1), try refs.roles.count(&s, null));
     const role = (try refs.roles.findByPk(&s, &.{.{ .int = 1 }})).?;
     try testing.expectEqualStrings("管理员", role.get("Name").?.text);
+}
+
+test "数据包：clear_first 恢复前清空目标表（切库场景）" {
+    const a = testing.allocator;
+    var dal = try archiveDal(a);
+    defer dal.deinit();
+    var s = try dal.openSession();
+    defer s.deinit();
+
+    const refs = try seedTwoTables(a, &dal, &s); // 2 个用户 + 1 个角色
+    const path = ".zig-cache/tmp/dbpackage-clear-first.zip";
+    const out = try backupAllToFile(a, &s, &.{ refs.users, refs.roles }, archive_model_xml, path, .{});
+    defer @import("zzig").File.DeleteQuiet(path);
+    try testing.expectEqual(@as(usize, 3), out.rows);
+
+    // 模拟「目标库有残留数据」：多一个用户 + 一个角色
+    try insertOne(&s, refs.users, "残留", 99);
+    _ = try refs.roles.insert(&s, &[_]sqlbuild.Field{
+        .{ .name = "Name", .value = .{ .text = "残留角色" } },
+    });
+    try testing.expectEqual(@as(i64, 3), try refs.users.count(&s, null));
+    try testing.expectEqual(@as(i64, 2), try refs.roles.count(&s, null));
+
+    // 不清空：按主键合并，残留行仍然在（这就是切库后「多出旧数据」的成因）
+    _ = try restoreAllFromFile(a, &s, &dal, path, .{});
+    try testing.expectEqual(@as(i64, 3), try refs.users.count(&s, null));
+
+    // 清空后再恢复：与源库完全一致（残留行被清掉）
+    const cleared = try restoreAllFromFile(a, &s, &dal, path, .{ .clear_first = true });
+    try testing.expectEqual(@as(usize, 3), cleared.rows);
+    try testing.expectEqual(@as(i64, 2), try refs.users.count(&s, null));
+    try testing.expectEqual(@as(i64, 1), try refs.roles.count(&s, null));
+
+    // 源库该表为空时目标表也要清（归档里只有 `#columns` 没有数据行）
+    _ = try s.execute("DELETE FROM \"Role\"", &.{});
+    const empty_path = ".zig-cache/tmp/dbpackage-clear-first-empty.zip";
+    _ = try backupAllToFile(a, &s, &.{refs.roles}, archive_model_xml, empty_path, .{});
+    defer @import("zzig").File.DeleteQuiet(empty_path);
+    _ = try refs.roles.insert(&s, &[_]sqlbuild.Field{
+        .{ .name = "Name", .value = .{ .text = "又一条残留" } },
+    });
+    try testing.expectEqual(@as(i64, 1), try refs.roles.count(&s, null));
+    _ = try restoreAllFromFile(a, &s, &dal, empty_path, .{ .clear_first = true });
+    try testing.expectEqual(@as(i64, 0), try refs.roles.count(&s, null));
 }
 
 test "数据包：gz 单表流归档往返（多表按块头切分）" {

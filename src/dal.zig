@@ -1269,58 +1269,57 @@ pub const Dal = struct {
         return out;
     }
 
+    /// 该连接下的**模型表名**（`conn_name` 为空/等于主连接名 = 主连接；大小写不敏感）。
+    /// 备份 / 迁移 / 连接面板都要「按连接取表」，原先各项目各写一份 → 下沉到这里。
+    /// 只做**模型层过滤**、不碰连接：调用方需要读写时自己 `dal.table(name)` 取引用。
+    pub fn tableNamesOfConn(self: *Dal, alloc: std.mem.Allocator, conn_name: []const u8) ![][]const u8 {
+        var list: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer list.deinit(alloc);
 
-/// 该连接下的**模型表名**（`conn_name` 为空/等于主连接名 = 主连接；大小写不敏感）。
-/// 备份 / 迁移 / 连接面板都要「按连接取表」，原先各项目各写一份 → 下沉到这里。
-/// 只做**模型层过滤**、不碰连接：调用方需要读写时自己 `dal.table(name)` 取引用。
-pub fn tableNamesOfConn(self: *Dal, alloc: std.mem.Allocator, conn_name: []const u8) ![][]const u8 {
-    var list: std.ArrayListUnmanaged([]const u8) = .empty;
-    errdefer list.deinit(alloc);
+        const want = std.mem.trim(u8, conn_name, " \t\r\n");
+        const main_name = self.main_name;
+        const want_main = want.len == 0 or std.ascii.eqlIgnoreCase(want, main_name) or std.ascii.eqlIgnoreCase(want, "main");
 
-    const want = std.mem.trim(u8, conn_name, " \t\r\n");
-    const main_name = self.main_name;
-    const want_main = want.len == 0 or std.ascii.eqlIgnoreCase(want, main_name) or std.ascii.eqlIgnoreCase(want, "main");
-
-    for (self.model.tables) |tb| {
-        const conn = if (tb.conn_name) |v| std.mem.trim(u8, v, " \t\r\n") else "";
-        const is_main_table = conn.len == 0 or std.ascii.eqlIgnoreCase(conn, main_name);
-        if (want_main) {
-            if (!is_main_table) continue;
-        } else if (!std.ascii.eqlIgnoreCase(conn, want)) continue;
-        try list.append(alloc, tb.name);
+        for (self.model.tables) |tb| {
+            const conn = if (tb.conn_name) |v| std.mem.trim(u8, v, " \t\r\n") else "";
+            const is_main_table = conn.len == 0 or std.ascii.eqlIgnoreCase(conn, main_name);
+            if (want_main) {
+                if (!is_main_table) continue;
+            } else if (!std.ascii.eqlIgnoreCase(conn, want)) continue;
+            try list.append(alloc, tb.name);
+        }
+        return list.toOwnedSlice(alloc);
     }
-    return list.toOwnedSlice(alloc);
-}
 
-test "tableNamesOfConn：按连接过滤（主连接 / 指定连接 / 大小写不敏感）" {
-    const a = std.testing.allocator;
-    const xml =
-        \\<EntityModel>
-        \\  <Tables>
-        \\    <Table Name="A" TableName="A"><Columns><Column Name="Id" DataType="Int32" Identity="true" PrimaryKey="true"/></Columns></Table>
-        \\    <Table Name="B" TableName="B" ConnName="Membership"><Columns><Column Name="Id" DataType="Int32" Identity="true" PrimaryKey="true"/></Columns></Table>
-        \\  </Tables>
-        \\</EntityModel>
-    ;
-    const m = try EntityModel.parse(a, xml);
-    var d = try Dal.initWithModel(a, "Data Source=:memory:;Provider=SQLite", m);
-    defer d.deinit();
+    test "tableNamesOfConn：按连接过滤（主连接 / 指定连接 / 大小写不敏感）" {
+        const a = std.testing.allocator;
+        const xml =
+            \\<EntityModel>
+            \\  <Tables>
+            \\    <Table Name="A" TableName="A"><Columns><Column Name="Id" DataType="Int32" Identity="true" PrimaryKey="true"/></Columns></Table>
+            \\    <Table Name="B" TableName="B" ConnName="Membership"><Columns><Column Name="Id" DataType="Int32" Identity="true" PrimaryKey="true"/></Columns></Table>
+            \\  </Tables>
+            \\</EntityModel>
+        ;
+        const m = try EntityModel.parse(a, xml);
+        var d = try Dal.initWithModel(a, "Data Source=:memory:;Provider=SQLite", m);
+        defer d.deinit();
 
-    const mains = try d.tableNamesOfConn(a, "");
-    defer a.free(mains);
-    try std.testing.expectEqual(@as(usize, 1), mains.len);
-    try std.testing.expectEqualStrings("A", mains[0]);
+        const mains = try d.tableNamesOfConn(a, "");
+        defer a.free(mains);
+        try std.testing.expectEqual(@as(usize, 1), mains.len);
+        try std.testing.expectEqualStrings("A", mains[0]);
 
-    const members = try d.tableNamesOfConn(a, " membership ");
-    defer a.free(members);
-    try std.testing.expectEqual(@as(usize, 1), members.len);
-    try std.testing.expectEqualStrings("B", members[0]);
+        const members = try d.tableNamesOfConn(a, " membership ");
+        defer a.free(members);
+        try std.testing.expectEqual(@as(usize, 1), members.len);
+        try std.testing.expectEqualStrings("B", members[0]);
 
-    // 主库名（默认 DH）等价于「不指定连接」
-    const by_main = try d.tableNamesOfConn(a, "DH");
-    defer a.free(by_main);
-    try std.testing.expectEqual(@as(usize, 1), by_main.len);
-}
+        // 主库名（默认 DH）等价于「不指定连接」
+        const by_main = try d.tableNamesOfConn(a, "DH");
+        defer a.free(by_main);
+        try std.testing.expectEqual(@as(usize, 1), by_main.len);
+    }
 
     pub fn connectionCount(self: *const Dal) usize {
         return self.connections.items.len;
@@ -1706,6 +1705,20 @@ test "tableNamesOfConn：按连接过滤（主连接 / 指定连接 / 大小写�
         ref.setWriteNotifier(@ptrCast(self), onTableWrite);
         ref.setInterceptorChain(self.chain);
         return ref;
+    }
+
+    /// 删除一张表（`DROP TABLE IF EXISTS`，标识符按方言加引号）。
+    ///
+    /// **切库「重建目标库」专用**：删掉后由 [`syncSchema`] 按模型重新建，
+    /// 主键 / 自增起点 / 唯一索引一并重置——避免残留行与旧自增序列导致「Id 等唯一值对不上」。
+    /// 普通业务代码不要用（`syncSchema` 是非破坏增量同步，能不清表就不清表）。
+    pub fn dropTable(self: *Dal, s: *Session, table_name: []const u8) !void {
+        const quoted = try self.opts.provider.quoteAlloc(self.gpa, table_name);
+        defer self.gpa.free(quoted);
+        const sql = try std.fmt.allocPrint(self.gpa, "DROP TABLE IF EXISTS {s}", .{quoted});
+        defer self.gpa.free(sql);
+        _ = try s.execute(sql, &.{});
+        self.invalidateCachesOn(table_name, self.tableConnName(table_name) catch self.connName(), null);
     }
 
     fn onTableWrite(ctx: *anyopaque, table_name: []const u8, conn_name: []const u8, key: ?i64) void {
