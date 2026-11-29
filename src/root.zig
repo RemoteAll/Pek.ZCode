@@ -84,6 +84,8 @@ pub const datadict = @import("datadict.zig");
 pub const contract = @import("contract.zig");
 /// 条件表达式构建（字符串条件 → 条件树 + 内存求值，对应 C# `WhereBuilder`）
 pub const where_builder = @import("where_builder.zig");
+/// 前端表格筛选条件（VOL `wheres` JSON → `Where`，按 `displayType` 解释）
+pub const volwheres = @import("volwheres.zig");
 /// 整表实体缓存（Blocking 一致性 + 写后自动失效）
 pub const cache = @import("cache.zig");
 /// 代码生成：Model.xml → Zig 实体
@@ -209,6 +211,7 @@ test {
     _ = @import("datadict.zig");
     _ = @import("contract.zig");
     _ = @import("where_builder.zig");
+    _ = @import("volwheres.zig");
     _ = @import("ported_csharp_tests.zig");
     _ = @import("entity_ext.zig");
     _ = @import("extends.zig");

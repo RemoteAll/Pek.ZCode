@@ -23,16 +23,18 @@ pub fn build(b: *std.Build) void {
     });
     unit_mod.addImport("zzig", zzig_mod);
 
+    // 只跑名称包含该子串的用例：`zig build unit -Dfilter=volwheres`
+    // （全量 317 项在 Windows 上要 1~2 分钟，改一处只想验证一条时用它）
+    //
+    // ★ Zig 0.17 起测试运行器**不再接受 `--test-filter`**（直接 panic: unrecognized
+    // command line argument），过滤必须走 `addTest` 的 `.filters`，在编译期生效。
+    const unit_filter = b.option([]const u8, "filter", "只跑名称包含该子串的用例") orelse "";
     const unit_tests = b.addTest(.{
         .name = "zcode-unit",
         .root_module = unit_mod,
+        .filters = if (unit_filter.len == 0) &.{} else &.{unit_filter},
     });
     const run_unit = b.addRunArtifact(unit_tests);
-    // 只跑名称包含该子串的用例：`zig build test -Dfilter=isWideningColumn`
-    // （全量 317 项在 Windows 上要 1~2 分钟，改一处只想验证一条时用它）
-    if (b.option([]const u8, "filter", "只跑名称包含该子串的用例")) |filter| {
-        run_unit.addArg(b.fmt("--test-filter={s}", .{filter}));
-    }
 
     // 集成测试（真实 SQLite：动态加载 sqlite3.dll / winsqlite3.dll）
     const itest_mod = b.createModule(.{
