@@ -81,6 +81,10 @@ pub const ConnectionOptions = struct {
     auth_source: []const u8 = "",
     /// HTTP 驱动（TDengine / InfluxDB）的请求超时（毫秒；0 = 不限）
     timeout_ms: u64 = 30_000,
+    /// `MapTo=<连接名>`：本连接是另一个连接的**别名**（C# `DH.NCode` 的多库写法，
+    /// 例 `DH = "MapTo=Pek"` 表示两者指向同一个库）。非空时其它字段无意义，
+    /// 由 `Dal.attachConnection` 解析（支持链式，最多 8 跳，检测循环）。
+    map_to: ?[]const u8 = null,
     /// 未识别的键值（原样保留，便于诊断/向前兼容）
     extra: []model.KeyValue = &.{},
 
@@ -98,6 +102,8 @@ pub const ConnectionOptions = struct {
         if (self.org.len > 0) gpa.free(self.org);
         if (self.bucket.len > 0) gpa.free(self.bucket);
         if (self.auth_source.len > 0) gpa.free(self.auth_source);
+        if (self.map_to) |v| gpa.free(v);
+        self.map_to = null;
         if (self.extra.len > 0) gpa.free(self.extra);
         if (self.journal_mode) |v| gpa.free(v);
         if (self.synchronous) |v| gpa.free(v);
@@ -176,6 +182,21 @@ pub fn defaultSqliteConnStr(
 ///
 /// 认得的键：`Provider` / `Data Source`（别名 `DataSource`/`Filename`）/
 /// `Migration` / `ShowSql` / `Readonly` / `Pooling`；其余键进 `extra`。
+/// 从连接串里取 `MapTo=<连接名>`（键名大小写不敏感；C# `DH.NCode` 的多库别名写法）。
+/// 不需要分配：返回值指向 `conn_str` 内部，调用方保证 `conn_str` 存活即可。
+pub fn mapToOf(conn_str: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, conn_str, ';');
+    while (it.next()) |segment_raw| {
+        const segment = std.mem.trim(u8, segment_raw, " \t\r\n");
+        const eq = std.mem.indexOfScalar(u8, segment, '=') orelse continue;
+        const key = std.mem.trim(u8, segment[0..eq], " \t\r\n");
+        if (!std.ascii.eqlIgnoreCase(key, "MapTo") and !std.ascii.eqlIgnoreCase(key, "Map To")) continue;
+        const val = std.mem.trim(u8, segment[eq + 1 ..], " \t\r\n");
+        return if (val.len > 0) val else null;
+    }
+    return null;
+}
+
 pub fn parseConnectionString(gpa: std.mem.Allocator, conn_str: []const u8) !ConnectionOptions {
     var opts = ConnectionOptions{};
     // 任何中途失败都要把已复制的字段还回去（`deinit` 对空字段是安全的）
@@ -192,6 +213,9 @@ pub fn parseConnectionString(gpa: std.mem.Allocator, conn_str: []const u8) !Conn
         const value = std.mem.trim(u8, segment[eq_pos + 1 ..], " \t\r\n");
         if (std.ascii.eqlIgnoreCase(key, "Provider")) {
             opts.provider = DatabaseKind.fromProvider(value) orelse return error.Unsupported;
+        } else if (std.ascii.eqlIgnoreCase(key, "MapTo") or std.ascii.eqlIgnoreCase(key, "Map To")) {
+            // 别名连接：值是**另一个连接名**（不是连接串），语义在 attachConnection 里解析
+            opts.map_to = try gpa.dupe(u8, value);
         } else if (std.ascii.eqlIgnoreCase(key, "Data Source") or
             std.ascii.eqlIgnoreCase(key, "DataSource") or
             std.ascii.eqlIgnoreCase(key, "Filename") or
@@ -366,6 +390,8 @@ pub const Dal = struct {
     shard_routes: std.ArrayListUnmanaged(ShardRoute) = .empty,
     /// 额外挂载的命名连接（跨库分片 / 多库共存用）
     connections: std.ArrayListUnmanaged(NamedConn) = .empty,
+    /// 主连接的**名字**（`MapTo=` 别名可以指向它；C# 惯例叫 `DH`）
+    main_name: []const u8 = "DH",
     /// 写入拦截器链（不拥有，由调用方创建与销毁）
     chain: ?*interceptor.Chain = null,
     /// 跨进程缓存版本协调器（可选，类型擦除——避免 `dal` ← `dbcache` 循环依赖）
@@ -1126,9 +1152,61 @@ pub const Dal = struct {
     }
 
     /// 挂载一个命名连接（用于跨库分片 / 多库共存）。同名覆盖，幂等。
+    /// 挂载命名连接。
+    ///
+    /// 若 `conn_str` 是 **`MapTo=<连接名>`**（C# `DH.NCode` 的多库别名写法，见
+    /// Rust `Pek.RCode::DatabaseFile::map_to_chain`），则直接复制目标连接的参数：
+    /// 支持链式（最多 8 跳）、循环检测，目标可以是已挂载连接，也可以是主库（`main_name`）。
     pub fn attachConnection(self: *Dal, name: []const u8, conn_str: []const u8) !void {
         var opts = try parseConnectionString(self.gpa, conn_str);
         errdefer opts.deinit(self.gpa);
+
+        if (opts.map_to) |first_target| {
+            // ★ 必须先把目标名拷出来：下面 `opts.deinit` 会释放 `map_to` 指向的缓冲，
+            //   直接用 `first_target` 就是 use-after-free（2026-11-29 单测直接暴露成 MapToUnknownTarget）。
+            const target_owned = try self.gpa.dupe(u8, std.mem.trim(u8, first_target, " \t\r\n"));
+            defer self.gpa.free(target_owned);
+            opts.deinit(self.gpa);
+            var cur: []const u8 = target_owned;
+            var visited: [8][]const u8 = undefined;
+            var visited_count: usize = 0;
+            var hop: usize = 0;
+            while (true) {
+                hop += 1;
+                if (hop > 8) return error.MapToTooDeep;
+                for (visited[0..visited_count]) |v| {
+                    if (std.ascii.eqlIgnoreCase(v, cur)) return error.MapToCycle;
+                }
+                if (visited_count < visited.len) {
+                    visited[visited_count] = cur;
+                    visited_count += 1;
+                }
+
+                // 指向主库：直接复制主连接参数
+                if (std.ascii.eqlIgnoreCase(cur, self.main_name)) {
+                    var cloned = try cloneOptions(self.gpa, &self.opts);
+                    errdefer cloned.deinit(self.gpa);
+                    try self.putConnection(name, cloned);
+                    return;
+                }
+
+                var found = false;
+                for (self.connections.items) |c| {
+                    if (!std.ascii.eqlIgnoreCase(c.name, cur)) continue;
+                    found = true;
+                    // 命中另一个别名 → 继续跟随（链式）
+                    if (c.opts.map_to) |next| {
+                        cur = std.mem.trim(u8, next, " \t\r\n");
+                        break;
+                    }
+                    var cloned = try cloneOptions(self.gpa, &c.opts);
+                    errdefer cloned.deinit(self.gpa);
+                    try self.putConnection(name, cloned);
+                    return;
+                }
+                if (!found) return error.MapToUnknownTarget;
+            }
+        }
 
         if (opts.provider != self.opts.provider) {
             std.debug.print(
@@ -1139,14 +1217,53 @@ pub const Dal = struct {
             return error.Unsupported;
         }
 
+        try self.putConnection(name, opts);
+    }
+
+    /// 写入/替换命名连接（`opts` 所有权转移给 Dal）。
+    fn putConnection(self: *Dal, name: []const u8, opts: ConnectionOptions) !void {
+        const owned = opts;
         for (self.connections.items) |*c| {
             if (std.ascii.eqlIgnoreCase(c.name, name)) {
                 c.opts.deinit(self.gpa);
-                c.opts = opts;
+                c.opts = owned;
                 return;
             }
         }
-        try self.connections.append(self.gpa, .{ .name = try self.gpa.dupe(u8, name), .opts = opts });
+        errdefer {
+            var tmp = owned;
+            tmp.deinit(self.gpa);
+        }
+        try self.connections.append(self.gpa, .{ .name = try self.gpa.dupe(u8, name), .opts = owned });
+    }
+
+    /// 深拷贝连接参数（别名连接需要独立一份，避免与目标共享内存后重复释放）。
+    fn cloneOptions(gpa: std.mem.Allocator, src: *const ConnectionOptions) !ConnectionOptions {
+        var out = src.*;
+        out.data_source = try gpa.dupe(u8, src.data_source);
+        out.server = try gpa.dupe(u8, src.server);
+        out.pipe_name = try gpa.dupe(u8, src.pipe_name);
+        out.user = try gpa.dupe(u8, src.user);
+        out.password = try gpa.dupe(u8, src.password);
+        out.database = try gpa.dupe(u8, src.database);
+        out.ssl_ca = try gpa.dupe(u8, src.ssl_ca);
+        out.token = try gpa.dupe(u8, src.token);
+        out.org = try gpa.dupe(u8, src.org);
+        out.bucket = try gpa.dupe(u8, src.bucket);
+        out.auth_source = try gpa.dupe(u8, src.auth_source);
+        out.map_to = null;
+        if (src.journal_mode) |v| out.journal_mode = try gpa.dupe(u8, v);
+        if (src.synchronous) |v| out.synchronous = try gpa.dupe(u8, v);
+        if (src.extra.len > 0) {
+            const extra = try gpa.alloc(model.KeyValue, src.extra.len);
+            for (src.extra, 0..) |kv, i| {
+                extra[i] = .{ .key = try gpa.dupe(u8, kv.key), .value = try gpa.dupe(u8, kv.value) };
+            }
+            out.extra = extra;
+        } else {
+            out.extra = &.{};
+        }
+        return out;
     }
 
     pub fn connectionCount(self: *const Dal) usize {
@@ -2920,4 +3037,32 @@ test "Migration=On 不改列类型（只创建语义）" {
         // 仍是建表时的 20 长（On 档不动结构）
         try std.testing.expectEqualStrings("nvarchar(20)", findExistingColumn(infos, "Code").?.type_text);
     }
+}
+
+test "MapTo 别名：指向已挂载连接 / 主库 / 未知目标" {
+    const a = std.testing.allocator;
+    const m = try EntityModel.parse(a, "<EntityModel><Tables/></EntityModel>");
+    var d = try Dal.initWithModel(a, "Data Source=:memory:;Provider=SQLite", m);
+    defer d.deinit();
+
+    try d.attachConnection("Membership", "Data Source=:memory:;Provider=SQLite");
+    try std.testing.expect(d.hasConnection("Membership"));
+
+    // 别名 → 已挂载连接（复制其参数）
+    try d.attachConnection("Alias1", "MapTo=Membership");
+    try std.testing.expect(d.hasConnection("Alias1"));
+
+    // 别名 → 主库（main_name 默认 DH）
+    try d.attachConnection("Alias2", "MapTo=dh");
+    try std.testing.expect(d.hasConnection("Alias2"));
+
+    // 未知目标明确报错（不静默连错库）
+    try std.testing.expectError(error.MapToUnknownTarget, d.attachConnection("Bad", "MapTo=NotExist"));
+}
+
+test "mapToOf：大小写不敏感取别名" {
+    try std.testing.expectEqualStrings("Pek", mapToOf("Provider=MySQL;MapTo=Pek").?);
+    try std.testing.expect(mapToOf("Provider=MySQL;Server=x") == null);
+    // 键名大小写不敏感；值原样返回（由调用方自己 decide 大小写）
+    try std.testing.expect(std.ascii.eqlIgnoreCase("Log", mapToOf("mapto= log ").?));
 }

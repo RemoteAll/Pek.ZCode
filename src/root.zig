@@ -55,10 +55,14 @@ pub const sqlite = zzig.sqlite;
 pub const mysql = zzig.mysql;
 pub const dbtable = @import("dbtable.zig");
 pub const dal = @import("dal.zig");
+/// 连接规格：字段 ↔ 连接串（`formatConnectionString`）、可选数据库类型清单、轻量探活 `ping`
+pub const connspec = @import("connspec.zig");
 /// 数据访问层（连接 / 结构同步 / 缓存失效）
 pub const Dal = dal.Dal;
 /// 连接串解析（XCode 口径：`Data Source=...;Provider=...`，MySQL 用 `Server/Port/Uid/Pwd/Database`）
 pub const parseConnectionString = dal.parseConnectionString;
+/// 从连接串里取 `MapTo=<连接名>`（C# `DH.NCode` 的多库别名写法；不分配，指向入参内部）
+pub const mapToOf = dal.mapToOf;
 /// 未配置连接串时的回退：按连接名生成默认 SQLite 连接串（与 C# `DAL.Init` 一致）
 pub const defaultSqliteConnStr = dal.defaultSqliteConnStr;
 pub const ConnectionOptions = dal.ConnectionOptions;
@@ -182,6 +186,7 @@ test {
     _ = @import("session.zig");
     _ = @import("dbtable.zig");
     _ = @import("dal.zig");
+    _ = @import("connspec.zig");
     _ = @import("entity.zig");
     _ = @import("cache.zig");
     _ = @import("codegen.zig");
