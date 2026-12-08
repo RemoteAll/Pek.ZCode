@@ -279,7 +279,7 @@ pub const DatabaseKind = enum {
                 .single => gpa.dupe(u8, "single"),
                 .double => gpa.dupe(u8, "real"),
                 .decimal => gpa.dupe(u8, "decimal"),
-                .string => if (col.length > 0) std.fmt.allocPrint(gpa, "nvarchar({d})", .{col.length}) else gpa.dupe(u8, "text"),
+                .string => if (col.effectiveLength() > 0) std.fmt.allocPrint(gpa, "nvarchar({d})", .{col.effectiveLength()}) else gpa.dupe(u8, "text"),
                 .datetime => gpa.dupe(u8, "datetime"),
                 .binary => gpa.dupe(u8, "binary"),
                 .json => gpa.dupe(u8, "text"),
@@ -298,8 +298,8 @@ pub const DatabaseKind = enum {
                     const spec = mysqlDecimalSpec(col);
                     break :blk std.fmt.allocPrint(gpa, "decimal({d},{d})", .{ spec.precision, spec.scale });
                 },
-                .string => if (col.length > 0 and col.length <= 16383)
-                    std.fmt.allocPrint(gpa, "varchar({d})", .{col.length})
+                .string => if (col.effectiveLength() > 0 and col.effectiveLength() <= 16383)
+                    std.fmt.allocPrint(gpa, "varchar({d})", .{col.effectiveLength()})
                 else
                     gpa.dupe(u8, "longtext"),
                 .datetime => datetimeSpec(gpa, "datetime", col.scale),
@@ -317,7 +317,7 @@ pub const DatabaseKind = enum {
                 .single => gpa.dupe(u8, "real"),
                 .double => gpa.dupe(u8, "float"),
                 .decimal => std.fmt.allocPrint(gpa, "decimal({d},{d})", .{ col.precision, col.scale }),
-                .string => if (col.length <= 0 or col.length > 4000)
+                .string => if (col.effectiveLength() <= 0 or col.effectiveLength() > 4000)
                     gpa.dupe(u8, "nvarchar(max)")
                 else
                     std.fmt.allocPrint(gpa, "nvarchar({d})", .{col.length}),
@@ -335,8 +335,8 @@ pub const DatabaseKind = enum {
                 .single => gpa.dupe(u8, "real"),
                 .double => gpa.dupe(u8, "double precision"),
                 .decimal => std.fmt.allocPrint(gpa, "numeric({d},{d})", .{ col.precision, col.scale }),
-                .string => if (col.length > 0)
-                    std.fmt.allocPrint(gpa, "varchar({d})", .{col.length})
+                .string => if (col.effectiveLength() > 0)
+                    std.fmt.allocPrint(gpa, "varchar({d})", .{col.effectiveLength()})
                 else
                     gpa.dupe(u8, "text"),
                 .datetime => datetimeSpec(gpa, "timestamp", col.scale),
@@ -354,7 +354,7 @@ pub const DatabaseKind = enum {
                 .single => gpa.dupe(u8, "binary_float"),
                 .double => gpa.dupe(u8, "binary_double"),
                 .decimal => std.fmt.allocPrint(gpa, "number({d},{d})", .{ col.precision, col.scale }),
-                .string => if (col.length <= 0 or col.length > 2000)
+                .string => if (col.effectiveLength() <= 0 or col.effectiveLength() > 2000)
                     gpa.dupe(u8, "clob")
                 else
                     std.fmt.allocPrint(gpa, "varchar2({d})", .{col.length}),
@@ -377,8 +377,8 @@ pub const DatabaseKind = enum {
                     std.fmt.allocPrint(gpa, "DEC({d},{d})", .{ col.precision, col.scale })
                 else
                     gpa.dupe(u8, "DEC"),
-                .string => if (col.length > 0 and col.length < 4000)
-                    std.fmt.allocPrint(gpa, "VARCHAR({d})", .{col.length})
+                .string => if (col.effectiveLength() > 0 and col.effectiveLength() < 4000)
+                    std.fmt.allocPrint(gpa, "VARCHAR({d})", .{col.effectiveLength()})
                 else
                     gpa.dupe(u8, "TEXT"),
                 .datetime => gpa.dupe(u8, "DATETIME"),
@@ -399,8 +399,8 @@ pub const DatabaseKind = enum {
                     std.fmt.allocPrint(gpa, "NUMBER({d},{d})", .{ col.precision, col.scale })
                 else
                     gpa.dupe(u8, "NUMBER"),
-                .string => if (col.length > 0)
-                    std.fmt.allocPrint(gpa, "VARCHAR2({d})", .{col.length})
+                .string => if (col.effectiveLength() > 0)
+                    std.fmt.allocPrint(gpa, "VARCHAR2({d})", .{col.effectiveLength()})
                 else
                     gpa.dupe(u8, "CLOB"),
                 .datetime => gpa.dupe(u8, "DATE"),
@@ -425,8 +425,8 @@ pub const DatabaseKind = enum {
                     std.fmt.allocPrint(gpa, "DECIMAL({d},{d})", .{ col.precision, col.scale })
                 else
                     gpa.dupe(u8, "DECIMAL"),
-                .string => if (col.length > 0)
-                    std.fmt.allocPrint(gpa, "NVARCHAR({d})", .{col.length})
+                .string => if (col.effectiveLength() > 0)
+                    std.fmt.allocPrint(gpa, "NVARCHAR({d})", .{col.effectiveLength()})
                 else
                     gpa.dupe(u8, "BLOB SUB_TYPE TEXT"),
                 .datetime => gpa.dupe(u8, "TIMESTAMP"),
@@ -448,8 +448,8 @@ pub const DatabaseKind = enum {
                     std.fmt.allocPrint(gpa, "DECIMAL({d},{d})", .{ col.precision, col.scale })
                 else
                     gpa.dupe(u8, "DECIMAL"),
-                .string => if (col.length > 0 and col.length < 5000)
-                    std.fmt.allocPrint(gpa, "VARCHAR({d})", .{col.length})
+                .string => if (col.effectiveLength() > 0 and col.effectiveLength() < 5000)
+                    std.fmt.allocPrint(gpa, "VARCHAR({d})", .{col.effectiveLength()})
                 else
                     gpa.dupe(u8, "LONGTEXT"),
                 .datetime => gpa.dupe(u8, "DATETIME"),
@@ -468,8 +468,8 @@ pub const DatabaseKind = enum {
                 .single => gpa.dupe(u8, "single"),
                 .double => gpa.dupe(u8, "real"),
                 .decimal => gpa.dupe(u8, "money"),
-                .string => if (col.length > 0)
-                    std.fmt.allocPrint(gpa, "nvarchar({d})", .{col.length})
+                .string => if (col.effectiveLength() > 0)
+                    std.fmt.allocPrint(gpa, "nvarchar({d})", .{col.effectiveLength()})
                 else
                     gpa.dupe(u8, "ntext"),
                 .datetime => gpa.dupe(u8, "datetime"),
@@ -487,8 +487,8 @@ pub const DatabaseKind = enum {
                 .single => gpa.dupe(u8, "real"),
                 .double => gpa.dupe(u8, "float"),
                 .decimal => gpa.dupe(u8, "money"),
-                .string => if (col.length > 0)
-                    std.fmt.allocPrint(gpa, "nvarchar({d})", .{col.length})
+                .string => if (col.effectiveLength() > 0)
+                    std.fmt.allocPrint(gpa, "nvarchar({d})", .{col.effectiveLength()})
                 else
                     gpa.dupe(u8, "ntext"),
                 .datetime => gpa.dupe(u8, "datetime"),
@@ -546,8 +546,8 @@ pub const DatabaseKind = enum {
                 .int64 => gpa.dupe(u8, "BIGINT"),
                 .single => gpa.dupe(u8, "FLOAT"),
                 .double, .decimal => gpa.dupe(u8, "DOUBLE"),
-                .string => if (col.length > 0)
-                    std.fmt.allocPrint(gpa, "NCHAR({d})", .{col.length})
+                .string => if (col.effectiveLength() > 0)
+                    std.fmt.allocPrint(gpa, "NCHAR({d})", .{col.effectiveLength()})
                 else
                     gpa.dupe(u8, "NCHAR(64)"),
                 .datetime => gpa.dupe(u8, "TIMESTAMP"),
@@ -1311,7 +1311,7 @@ fn columnDefaultSql(gpa: std.mem.Allocator, kind: DatabaseKind, col: ColumnMeta)
 /// 该列在 MySQL 里是不是 TEXT/BLOB 系列（建索引必须带前缀长度）。
 fn mysqlNeedsIndexPrefix(col: ColumnMeta) bool {
     return switch (col.data_type) {
-        .string => col.length <= 0 or col.length > 16383,
+        .string => col.effectiveLength() <= 0 or col.effectiveLength() > 16383,
         .binary => true,
         else => false,
     };
@@ -1330,7 +1330,7 @@ fn sampleTable() TableMeta {
         .columns = &[_]ColumnMeta{
             .{ .name = "Id", .data_type = .int32, .identity = true, .primary_key = true },
             .{ .name = "Code", .data_type = .string, .length = 50 },
-            .{ .name = "Title", .data_type = .string },
+            .{ .name = "Title", .data_type = .string, .length = -1 }, // 显式 Text（不限长）
             .{ .name = "Amount", .data_type = .decimal, .precision = 18, .scale = 4 },
             .{ .name = "Ok", .data_type = .boolean },
             .{ .name = "CreateTime", .data_type = .datetime },
@@ -1491,6 +1491,38 @@ test "MySQL longtext 索引自动加前缀长度" {
     }
     try std.testing.expect(std.mem.indexOf(u8, joined.items, "(`Code`)") != null);
     try std.testing.expect(std.mem.indexOf(u8, joined.items, "(`Title`(191))") != null);
+}
+
+test "String 未声明 Length 按 XCode 默认 50（不建 longtext、索引无前缀）" {
+    const a = std.testing.allocator;
+
+    // 未声明长度（0）→ 生效 50
+    const plain = ColumnMeta{ .name = "S", .data_type = .string };
+    try std.testing.expectEqual(@as(i32, 50), plain.effectiveLength());
+    const mysql_plain = try DatabaseKind.mysql.fieldTypeAlloc(a, plain);
+    defer a.free(mysql_plain);
+    try std.testing.expectEqualStrings("varchar(50)", mysql_plain);
+
+    // 显式 Text（-1）→ 不限长
+    const text = ColumnMeta{ .name = "T", .data_type = .string, .length = -1 };
+    try std.testing.expectEqual(@as(i32, 0), text.effectiveLength());
+    const mysql_text = try DatabaseKind.mysql.fieldTypeAlloc(a, text);
+    defer a.free(mysql_text);
+    try std.testing.expectEqualStrings("longtext", mysql_text);
+
+    // 索引用前缀：只有“不限长”才带 (191)
+    var t = TableMeta{
+        .name = "Z",
+        .table_name = "DH_Z",
+        .columns = &[_]ColumnMeta{ plain, text },
+    };
+    const plain_idx = (try DatabaseKind.mysql.createIndexAlloc(a, &t, .{ .columns = &[_][]const u8{"S"} })).?;
+    defer a.free(plain_idx);
+    try std.testing.expectEqualStrings("CREATE INDEX `ix_DH_Z_S` ON `DH_Z` (`S`)", plain_idx);
+
+    const text_idx = (try DatabaseKind.mysql.createIndexAlloc(a, &t, .{ .columns = &[_][]const u8{"T"} })).?;
+    defer a.free(text_idx);
+    try std.testing.expect(std.mem.indexOf(u8, text_idx, "(`T`(191))") != null);
 }
 
 test "分页语法（SQLite）" {

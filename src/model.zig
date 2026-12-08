@@ -145,6 +145,14 @@ pub const ColumnMeta = struct {
     column_name: ?[]const u8 = null,
     data_type: DataType,
     raw_type: ?[]const u8 = null,
+    /// 列长度（字符）。语义（与 C# XCode 一致）：
+    /// - `> 0`：显式长度（`varchar(n)`）；
+    /// - `0`：**未声明** —— `applyCsharpColumnDefaults` 会按 XCode 默认补成 `50`；
+    /// - `-1`：显式 `DataType="Text"`（不限长，建 `longtext`/`clob`，MySQL 索引需前缀）。
+    ///
+    /// 为什么用 `-1` 而不是再加一个字段：`String` 与 `Text` 在 `DataType` 枚举里合并为 `.string`，
+    /// 但建表语义相反（`varchar(50)` vs `longtext`）——必须有办法记住「显式 Text」。
+    /// 全仓对长度的判断都是 `<= 0` / `> 0`，负数天然归入「不限长」，不需要改其它判断。
     length: i32 = 0,
     precision: i32 = 0,
     scale: i32 = 0,
@@ -173,10 +181,27 @@ pub const ColumnMeta = struct {
     using_cache: ?bool = null,
     extra: []const KeyValue = &.{},
 
+    /// XCode 语义下的**生效长度**（`String` 专用）：
+    /// - `> 0` → 该长度；
+    /// - `== 0`（模型没写 Length）→ **50**（XCode 生成实体时 `[DataObjectField(..., 50)]`，建 `varchar(50)`）；
+    /// - `< 0`（显式 `DataType="Text"`）→ **0**，表示不限长（建 `longtext`/`text`/`clob`）。
+    ///
+    /// 建表 / 索引前缀 / 行大小估算都只看这个方法，**不要直接读 `length`**：
+    /// 否则「模型没写 Length」会被当成 longtext，与 C# 建的 `varchar(50)` 不一致，
+    /// MySQL 上再建索引就必须加 `(191)` 前缀 → 遇上短列直接 `ERROR 1089`。
+    pub fn effectiveLength(self: ColumnMeta) i32 {
+        if (self.length > 0) return self.length;
+        if (self.length < 0) return 0;
+        return 50;
+    }
+
     /// 该列在 MySQL 行内的估算字节数（varchar = 4n+2；Text/JSON 只计指针）。
     pub fn mysqlRowBytes(self: ColumnMeta) usize {
         return switch (self.data_type) {
-            .string => if (self.length > 0) @as(usize, @intCast(self.length)) * 4 + 2 else 20,
+            .string => blk: {
+                const n = self.effectiveLength();
+                break :blk if (n > 0) @as(usize, @intCast(n)) * 4 + 2 else 20;
+            },
             .json => 20,
             .binary => if (self.length > 0) @as(usize, @intCast(self.length)) else 20,
             else => 8,
@@ -185,7 +210,7 @@ pub const ColumnMeta = struct {
 
     /// 是否「超宽 varchar」（规范要求改用 `Text`）。
     pub fn isWideVarchar(self: ColumnMeta) bool {
-        return self.data_type == .string and self.length > mysql_safe_varchar_chars;
+        return self.data_type == .string and self.effectiveLength() > mysql_safe_varchar_chars;
     }
 };
 
@@ -278,7 +303,7 @@ pub const TableMeta = struct {
         var widest: [5][]const u8 = undefined;
         var count: usize = 0;
         for (self.columns) |c| {
-            if (c.data_type != .string or c.length <= 0) continue;
+            if (c.data_type != .string or c.effectiveLength() <= 0) continue;
             if (count < widest.len) {
                 widest[count] = c.name;
                 count += 1;
@@ -403,6 +428,12 @@ pub const EntityModel = struct {
             const cols = @constCast(tbl.columns);
             for (cols) |*col| {
                 if (col.primary_key or col.identity) continue;
+                // XCode 语义：`String` 未声明 Length → 默认 **50**（C# 生成的实体就是
+                // `[DataObjectField(..., 50)]`，建出来是 `varchar(50)`）。
+                // 不补的话 Zig 会建 `longtext`，与 C# 的表结构不一致，MySQL 上再建索引
+                // 就必须加 `(191)` 前缀 —— 遇上 C# 建的短列直接 `ERROR 1089`（2026-12-08 真实事故）。
+                // 显式 `Text` 用 `-1` 标记，不能补（否则长文本会被缩成 50）。
+                if (col.data_type == .string and col.length == 0) col.length = 50;
                 if (!col.nullable_explicit) {
                     col.nullable = switch (col.data_type) {
                         .boolean, .byte, .int16, .int32, .int64, .single, .double, .decimal => false,
@@ -654,7 +685,9 @@ pub const EntityModel = struct {
                 try b.add("        <Column");
                 try writeAttr(&b, "Name", c.name);
                 try writeAttr(&b, "ColumnName", c.column_name);
-                try writeAttr(&b, "DataType", c.data_type.name());
+                // `length = -1` 是显式 Text 的标记：反写时要还原成 `DataType="Text"`，
+                // 否则再解析会变成 `String` + 无 Length → 被默认成 50，长文本列被截断。
+                try writeAttr(&b, "DataType", if (c.data_type == .string and c.length < 0) "Text" else c.data_type.name());
                 try writeAttr(&b, "RawType", c.raw_type);
                 if (c.length > 0) try b.fmt(" Length=\"{d}\"", .{c.length});
                 if (c.precision > 0) try b.fmt(" Precision=\"{d}\"", .{c.precision});
@@ -771,12 +804,18 @@ fn parseColumn(a: std.mem.Allocator, e: *const zzig.xml.Dom.Element, table_name:
     const type_text = attrString(e, "DataType") orelse return error.InvalidModel;
     const data_type = DataType.fromName(type_text) catch return error.InvalidModel;
 
+    // 显式 `Text` 与 `String` 都映射到 `.string`，但建表语义相反：
+    // `String` 未写 Length → XCode 默认 50（varchar）；`Text` → 不限长（longtext）。
+    // 用 `length = -1` 记住「显式 Text」，否则 applyCsharpColumnDefaults 会把长文本列缩成 50。
+    const declared_len = attrI32(e, "Length");
+    const is_text = std.ascii.eqlIgnoreCase(std.mem.trim(u8, type_text, " \t\r\n"), "text");
+
     var col = ColumnMeta{
         .name = name,
         .column_name = attrString(e, "ColumnName"),
         .data_type = data_type,
         .raw_type = attrString(e, "RawType"),
-        .length = attrI32(e, "Length"),
+        .length = if (declared_len > 0) declared_len else if (is_text) -1 else declared_len,
         .precision = attrI32(e, "Precision"),
         .scale = attrI32(e, "Scale"),
         .identity = attrBool(e, "Identity"),

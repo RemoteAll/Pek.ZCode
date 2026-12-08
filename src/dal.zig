@@ -1911,7 +1911,12 @@ pub const Dal = struct {
                 report.columns_added += 1;
             }
 
-            // 索引：按名字幂等比对
+            // 索引：按**列组合**幂等比对（对齐 Rust `Pek.RCode::sync_table_indexes`）。
+            // 库里的索引名未必等于 Zig 生成名（C# `BindIndex` 名如 `IU_DH_Project_AccessId`），
+            // 只按名字判「不存在」会再建一条同列索引。
+            const specs = try existingIndexSpecs(s, self.gpa, self.opts.provider, t.effectiveTableName());
+            defer if (specs) |x| freeIndexSpecs(self.gpa, x);
+
             for (t.indexes) |idx| {
                 const idx_sql_opt = try self.opts.provider.createIndexAlloc(self.gpa, t, idx);
                 if (idx_sql_opt == null) continue;
@@ -1920,7 +1925,16 @@ pub const Dal = struct {
 
                 const idx_name = try self.opts.provider.indexNameAlloc(self.gpa, t, idx);
                 defer self.gpa.free(idx_name);
-                if (try indexExists(s, self.opts.provider, idx_name)) continue;
+
+                // 表达式索引读不回列（information_schema 里为 NULL）→ 只能按名字判存在
+                if (idx.expression != null) {
+                    if (try indexExists(s, self.opts.provider, idx_name)) continue;
+                } else if (specs) |list| {
+                    if (indexSatisfiedBy(list, idx.columns, idx.unique)) continue;
+                } else if (try indexExists(s, self.opts.provider, idx_name)) {
+                    // 方言读不到列级信息 → 回退按名字（保守）
+                    continue;
+                }
 
                 if (execute_ddl) {
                     self.execIndexDdl(s, idx_sql) catch |e| {
@@ -2008,7 +2022,13 @@ pub const Dal = struct {
         }
     }
 
-    /// 删除「库里有、模型里没有」的索引（`Migration=Full`）。
+    /// 删除「库里有、模型里没有」的索引（对齐 Rust `Pek.RCode::sync_table_indexes` 的清理段）。
+    ///
+    /// 判定口径：**按列组合**（不是按索引名）——
+    /// - 模型里有同列组合的索引 → 保留（哪怕名字与 Zig 生成名不同，例如 C# 的 `BindIndex` 名）；
+    /// - 同列组合已有唯一索引，残留的普通索引 → 冗余，删；
+    /// - 表达式索引读不回列 → 保守不删；
+    /// - 读不到列级信息的方言 → 回退按名字（与原来行为一致）。
     fn dropExtraIndexes(
         self: *Dal,
         s: *Session,
@@ -2016,6 +2036,34 @@ pub const Dal = struct {
         execute_ddl: bool,
         report: *SchemaReport,
     ) !void {
+        if (try existingIndexSpecs(s, self.gpa, self.opts.provider, t.effectiveTableName())) |list| {
+            defer freeIndexSpecs(self.gpa, list);
+            for (list) |e| {
+                if (e.columns.len == 0) continue; // 表达式索引读不回列 → 不判断
+
+                const in_model = blk: {
+                    for (t.indexes) |idx| {
+                        if (idx.expression != null) continue;
+                        if (sameIndexColumns(idx.columns, e.columns)) break :blk true;
+                    }
+                    break :blk false;
+                };
+                var redundant = false;
+                if (!e.unique) {
+                    for (list) |o| {
+                        if (o.unique and o.columns.len > 0 and sameIndexColumns(o.columns, e.columns)) {
+                            redundant = true;
+                            break;
+                        }
+                    }
+                }
+                if (in_model and !redundant) continue;
+                try self.dropIndexByName(s, t, e.name, execute_ddl, report);
+            }
+            return;
+        }
+
+        // 回退：方言读不到列级信息 → 按名字判定（保守，与原行为一致）
         const existing = try existingIndexes(s, self.gpa, self.opts.provider, t.effectiveTableName());
         defer freeColumnNames(self.gpa, existing);
 
@@ -2023,39 +2071,50 @@ pub const Dal = struct {
             // SQLite 的隐式索引（sqlite_autoindex_*）不能删
             if (std.ascii.startsWithIgnoreCase(idx_name, "sqlite_autoindex")) continue;
             if (try self.modelHasIndex(t, idx_name)) continue;
-
-            const sql = switch (self.opts.provider) {
-                .sqlite => blk: {
-                    const quoted = try self.opts.provider.quoteAlloc(self.gpa, idx_name);
-                    defer self.gpa.free(quoted);
-                    break :blk try std.fmt.allocPrint(self.gpa, "DROP INDEX {s}", .{quoted});
-                },
-                .mysql => blk: {
-                    const quoted_table = try self.opts.provider.quoteAlloc(self.gpa, t.effectiveTableName());
-                    defer self.gpa.free(quoted_table);
-                    const quoted_idx = try self.opts.provider.quoteAlloc(self.gpa, idx_name);
-                    defer self.gpa.free(quoted_idx);
-                    break :blk try std.fmt.allocPrint(self.gpa, "ALTER TABLE {s} DROP INDEX {s}", .{ quoted_table, quoted_idx });
-                },
-                .sqlserver => blk: {
-                    const quoted_table = try self.opts.provider.quoteAlloc(self.gpa, t.effectiveTableName());
-                    defer self.gpa.free(quoted_table);
-                    const quoted_idx = try self.opts.provider.quoteAlloc(self.gpa, idx_name);
-                    defer self.gpa.free(quoted_idx);
-                    break :blk try std.fmt.allocPrint(self.gpa, "DROP INDEX {s} ON {s}", .{ quoted_idx, quoted_table });
-                },
-                else => return error.Unsupported,
-            };
-            defer self.gpa.free(sql);
-
-            if (execute_ddl) {
-                _ = s.execute(sql, &.{}) catch |e| {
-                    std.debug.print("[sync_schema] 删索引失败：{s}.{s}\n  SQL: {s}\n  错误: {s}\n", .{ t.name, idx_name, sql, s.lastError() });
-                    return e;
-                };
-            }
-            report.indexes_dropped += 1;
+            try self.dropIndexByName(s, t, idx_name, execute_ddl, report);
         }
+    }
+
+    /// 按名字删一条索引（各方言语句不同；`execute_ddl=false` 只计数）。
+    fn dropIndexByName(
+        self: *Dal,
+        s: *Session,
+        t: *const model.TableMeta,
+        idx_name: []const u8,
+        execute_ddl: bool,
+        report: *SchemaReport,
+    ) !void {
+        const sql = switch (self.opts.provider) {
+            .sqlite => blk: {
+                const quoted = try self.opts.provider.quoteAlloc(self.gpa, idx_name);
+                defer self.gpa.free(quoted);
+                break :blk try std.fmt.allocPrint(self.gpa, "DROP INDEX {s}", .{quoted});
+            },
+            .mysql => blk: {
+                const quoted_table = try self.opts.provider.quoteAlloc(self.gpa, t.effectiveTableName());
+                defer self.gpa.free(quoted_table);
+                const quoted_idx = try self.opts.provider.quoteAlloc(self.gpa, idx_name);
+                defer self.gpa.free(quoted_idx);
+                break :blk try std.fmt.allocPrint(self.gpa, "ALTER TABLE {s} DROP INDEX {s}", .{ quoted_table, quoted_idx });
+            },
+            .sqlserver => blk: {
+                const quoted_table = try self.opts.provider.quoteAlloc(self.gpa, t.effectiveTableName());
+                defer self.gpa.free(quoted_table);
+                const quoted_idx = try self.opts.provider.quoteAlloc(self.gpa, idx_name);
+                defer self.gpa.free(quoted_idx);
+                break :blk try std.fmt.allocPrint(self.gpa, "DROP INDEX {s} ON {s}", .{ quoted_idx, quoted_table });
+            },
+            else => return error.Unsupported,
+        };
+        defer self.gpa.free(sql);
+
+        if (execute_ddl) {
+            _ = s.execute(sql, &.{}) catch |e| {
+                std.debug.print("[sync_schema] 删索引失败：{s}.{s}\n  SQL: {s}\n  错误: {s}\n", .{ t.name, idx_name, sql, s.lastError() });
+                return e;
+            };
+        }
+        report.indexes_dropped += 1;
     }
 
     /// 列结构对齐：类型 / 字符串长度 / 精度小数位。
@@ -2278,6 +2337,186 @@ fn modelHasColumn(t: *const model.TableMeta, name: []const u8) bool {
 }
 
 /// 读取现有索引名（SQLite：`PRAGMA index_list`；MySQL：`information_schema.statistics`）。
+/// 现有索引的完整描述：**按列组合**判定等价（对齐 Rust `Pek.RCode::catalog::read_indexes`）。
+///
+/// 为什么要读列而不是只看名字：C# / 历史版本建的索引名不一定等于 Zig 生成的
+/// `ix_{表}_{列}`（C# 的 `BindIndex` 名如 `IU_DH_Project_AccessId`）。按名字判「模型里没有」
+/// 会把**同列的等价索引**当成多余删掉再按 Zig 名重建（对生产库是无谓 DDL）；
+/// 按列组合判就能识别「同列不同名 = 已满足」。
+const ExistingIndex = struct {
+    name: []const u8,
+    unique: bool,
+    /// 列名（按索引内顺序）。空 = 读不到列（表达式索引），调用方必须保守跳过。
+    columns: []const []const u8,
+};
+
+fn freeIndexSpecs(gpa: std.mem.Allocator, specs: []ExistingIndex) void {
+    for (specs) |e| {
+        gpa.free(e.name);
+        for (e.columns) |c| gpa.free(c);
+        gpa.free(e.columns);
+    }
+    gpa.free(specs);
+}
+
+/// 列组合是否等价（顺序敏感、忽略大小写；与 Rust `same_index` 同口径）。
+fn sameIndexColumns(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.ascii.eqlIgnoreCase(x, y)) return false;
+    }
+    return true;
+}
+
+/// 库里是否已有满足模型这条索引的索引（**按列组合**，与 Rust `sync_table_indexes` 同口径）：
+/// - 模型要唯一 → 需要同列**唯一**索引；
+/// - 模型不要求唯一 → 同列任何索引都算满足（不降级）。
+fn indexSatisfiedBy(specs: []const ExistingIndex, columns: []const []const u8, want_unique: bool) bool {
+    for (specs) |e| {
+        if (e.columns.len == 0) continue; // 表达式索引读不回列
+        if (!sameIndexColumns(e.columns, columns)) continue;
+        if (!want_unique or e.unique) return true;
+    }
+    return false;
+}
+
+fn appendIndexSpec(
+    list: *std.ArrayListUnmanaged(ExistingIndex),
+    gpa: std.mem.Allocator,
+    name: []const u8,
+    unique: bool,
+    column: ?[]const u8,
+) !void {
+    for (list.items) |*e| {
+        if (!std.ascii.eqlIgnoreCase(e.name, name)) continue;
+        if (e.columns.len == 0) return; // 已标记「读不到列」的，保持保守
+        if (column) |c| {
+            const next = try gpa.alloc([]const u8, e.columns.len + 1);
+            errdefer gpa.free(next);
+            for (e.columns, 0..) |old, i| next[i] = old;
+            next[e.columns.len] = try gpa.dupe(u8, c);
+            gpa.free(e.columns);
+            e.columns = next;
+        } else {
+            // 表达式索引（列名读不回来）：整条标记为不可判定，调用方跳过
+            for (e.columns) |old| gpa.free(old);
+            gpa.free(e.columns);
+            e.columns = &.{};
+        }
+        return;
+    }
+    const cols: []const []const u8 = if (column) |c| blk: {
+        const one = try gpa.alloc([]const u8, 1);
+        one[0] = try gpa.dupe(u8, c);
+        break :blk one;
+    } else &.{};
+    try list.append(gpa, .{
+        .name = try gpa.dupe(u8, name),
+        .unique = unique,
+        .columns = cols,
+    });
+}
+
+/// 读取现有索引（名字 + 唯一性 + 列组合）。
+///
+/// 返回 `null` = 该方言读不到列级信息（调用方回退「按名字」的保守逻辑）。
+fn existingIndexSpecs(
+    s: *Session,
+    gpa: std.mem.Allocator,
+    kind: dialect.DatabaseKind,
+    table_name: []const u8,
+) !?[]ExistingIndex {
+    switch (kind) {
+        .sqlite, .mysql, .sqlserver => {},
+        else => return null,
+    }
+
+    var list: std.ArrayListUnmanaged(ExistingIndex) = .empty;
+    errdefer {
+        for (list.items) |e| {
+            gpa.free(e.name);
+            for (e.columns) |c| gpa.free(c);
+            gpa.free(e.columns);
+        }
+        list.deinit(gpa);
+    }
+
+    switch (kind) {
+        .sqlite => {
+            const quoted = try kind.quoteAlloc(gpa, table_name);
+            defer gpa.free(quoted);
+            const sql = try std.fmt.allocPrint(gpa, "PRAGMA index_list({s})", .{quoted});
+            defer gpa.free(sql);
+            const rows = try s.queryRows(sql, &.{});
+            for (rows) |row| {
+                const nm = blk: {
+                    const v = row.get("name") orelse continue;
+                    break :blk v.asText() orelse continue;
+                };
+                // 主键 / UNIQUE 约束的隐式索引不能删，也不参与「模型外索引」判定
+                if (std.ascii.startsWithIgnoreCase(nm, "sqlite_autoindex")) continue;
+                const uniq = if (row.get("unique")) |v| (v.asI64() orelse 0) != 0 else false;
+
+                const quoted_idx = try kind.quoteAlloc(gpa, nm);
+                defer gpa.free(quoted_idx);
+                const info_sql = try std.fmt.allocPrint(gpa, "PRAGMA index_info({s})", .{quoted_idx});
+                defer gpa.free(info_sql);
+                const info_rows = try s.queryRows(info_sql, &.{});
+                for (info_rows) |info| {
+                    const col_v = info.get("name") orelse {
+                        try appendIndexSpec(&list, gpa, nm, uniq, null);
+                        continue;
+                    };
+                    const col = col_v.asText() orelse {
+                        // 表达式索引：列名是 NULL
+                        try appendIndexSpec(&list, gpa, nm, uniq, null);
+                        continue;
+                    };
+                    try appendIndexSpec(&list, gpa, nm, uniq, col);
+                }
+            }
+        },
+        .mysql => {
+            // MySQL 8 的 information_schema 列名返回大写，统一按列序号取
+            const rows = try s.queryRows(
+                "SELECT index_name, non_unique, seq_in_index, column_name FROM information_schema.statistics " ++
+                    "WHERE table_schema = DATABASE() AND table_name = ? ORDER BY index_name, seq_in_index",
+                &.{.{ .text = table_name }},
+            );
+            for (rows) |row| {
+                if (row.values.len < 4) continue;
+                const nm = row.values[0].asText() orelse continue;
+                if (std.ascii.eqlIgnoreCase(nm, "PRIMARY")) continue;
+                const unique = (row.values[1].asI64() orelse 1) == 0;
+                try appendIndexSpec(&list, gpa, nm, unique, row.values[3].asText());
+            }
+        },
+        .sqlserver => {
+            // 只看用户索引：主键 / UNIQUE 约束不参与（与 Rust `read_indexes` 同口径）
+            const rows = try s.queryRows(
+                "SELECT i.name AS index_name, i.is_unique AS is_unique, c.name AS column_name " ++
+                    "FROM sys.indexes i " ++
+                    "JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id " ++
+                    "AND ic.is_included_column = 0 " ++
+                    "JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id " ++
+                    "WHERE i.object_id = OBJECT_ID(@p0) AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 " ++
+                    "ORDER BY i.name, ic.key_ordinal",
+                &.{.{ .text = table_name }},
+            );
+            for (rows) |row| {
+                const nm = blk: {
+                    const v = row.get("index_name") orelse continue;
+                    break :blk v.asText() orelse continue;
+                };
+                const uniq = if (row.get("is_unique")) |v| (v.asI64() orelse 0) != 0 else false;
+                try appendIndexSpec(&list, gpa, nm, uniq, if (row.get("column_name")) |v| v.asText() else null);
+            }
+        },
+        else => unreachable,
+    }
+    return try list.toOwnedSlice(gpa);
+}
+
 fn existingIndexes(s: *Session, gpa: std.mem.Allocator, kind: DatabaseKind, table_name: []const u8) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     errdefer list.deinit(gpa);
@@ -2964,6 +3203,86 @@ test "ODBC 家族（Access/SqlCe/DB2/HANA/Firebird/达梦/IRIS）：方言认得
         // Unix 上没装 unixODBC 是正常的
         try std.testing.expectEqual(@as(anyerror, @import("zzig").odbc.Error.OdbcNotAvailable), e);
     }
+}
+
+test "索引等价：按列组合判定（顺序敏感 / 忽略大小写 / 唯一性口径）" {
+    const code = [_][]const u8{"AccessId"};
+    const code_lower = [_][]const u8{"accessid"};
+    const code_and_tenant = [_][]const u8{ "AccessId", "TenantId" };
+
+    try std.testing.expect(sameIndexColumns(&code, &code_lower));
+    try std.testing.expect(!sameIndexColumns(&code, &code_and_tenant));
+
+    // C# 命名的同列唯一索引 → 模型这条唯一索引已满足（不再建 Zig 名的重复索引）
+    const specs = [_]ExistingIndex{
+        .{ .name = "IU_DH_Project_AccessId", .unique = true, .columns = &code },
+    };
+    try std.testing.expect(indexSatisfiedBy(&specs, &code_lower, true));
+    // 模型只要普通索引 → 同列唯一索引也算满足（不降级）
+    try std.testing.expect(indexSatisfiedBy(&specs, &code, false));
+    try std.testing.expect(!indexSatisfiedBy(&specs, &code_and_tenant, false));
+
+    // 库里只有普通索引、模型要唯一 → 不满足（需要升级）
+    const plain = [_]ExistingIndex{
+        .{ .name = "ix_x", .unique = false, .columns = &code },
+    };
+    try std.testing.expect(!indexSatisfiedBy(&plain, &code, true));
+    try std.testing.expect(indexSatisfiedBy(&plain, &code, false));
+
+    // 读不到列的表达式索引不参与判定
+    const unknown = [_]ExistingIndex{
+        .{ .name = "ix_expr", .unique = true, .columns = &.{} },
+    };
+    try std.testing.expect(!indexSatisfiedBy(&unknown, &code, true));
+}
+
+test "sync_schema：索引按列组合对齐（同列不同名保留 / 冗余与模型外删除）" {
+    const a = std.testing.allocator;
+    const db_path = try tempDbPath(a, "idxcol");
+    defer a.free(db_path);
+    defer @import("zzig").File.DeleteQuiet(db_path);
+
+    const xml =
+        \\<EntityModel><Tables><Table Name="JiLiYu" TableName="DH_JiLiYu">
+        \\  <Columns>
+        \\    <Column Name="Id" DataType="Int32" Identity="True" PrimaryKey="True" />
+        \\    <Column Name="Code" DataType="String" Length="50" />
+        \\  </Columns>
+        \\  <Indexes><Index Columns="Code" Unique="True" /></Indexes>
+        \\</Table></Tables></EntityModel>
+    ;
+
+    const m = try EntityModel.parse(a, xml);
+    const conn = try std.fmt.allocPrint(a, "Data Source={s};Provider=SQLite", .{db_path});
+    defer a.free(conn);
+
+    var dal = try Dal.initWithModel(a, conn, m);
+    defer dal.deinit();
+    var s = try dal.openSession();
+    defer s.deinit();
+    _ = try dal.syncSchema(&s);
+
+    // 模拟 C# 建的索引：同列、唯一，但名字是 C# 的 `BindIndex` 名
+    _ = try s.execute("DROP INDEX \"ix_DH_JiLiYu_Code\"", &.{});
+    _ = try s.execute("CREATE UNIQUE INDEX \"IU_DH_JiLiYu_Code\" ON \"DH_JiLiYu\" (\"Code\")", &.{});
+
+    const r2 = try dal.syncSchema(&s);
+    try std.testing.expectEqual(@as(usize, 0), r2.indexes_created); // 同列已满足 → 不再建
+    try std.testing.expectEqual(@as(usize, 0), r2.indexes_dropped); // 同列不同名 ≠ 多余
+    try std.testing.expect(try indexExists(&s, .sqlite, "IU_DH_JiLiYu_Code"));
+
+    // 同列残留的普通索引 → 冗余，删
+    _ = try s.execute("CREATE INDEX \"ix_redundant\" ON \"DH_JiLiYu\" (\"Code\")", &.{});
+    const r3 = try dal.syncSchema(&s);
+    try std.testing.expectEqual(@as(usize, 1), r3.indexes_dropped);
+    try std.testing.expect(!try indexExists(&s, .sqlite, "ix_redundant"));
+
+    // 模型外的索引 → 删（与 Rust `sync_table_indexes` 的清理段同口径，On 档即执行）
+    _ = try s.execute("ALTER TABLE \"DH_JiLiYu\" ADD COLUMN \"Legacy\" TEXT", &.{});
+    _ = try s.execute("CREATE INDEX \"ix_legacy\" ON \"DH_JiLiYu\" (\"Legacy\")", &.{});
+    const r4 = try dal.syncSchema(&s);
+    try std.testing.expectEqual(@as(usize, 1), r4.indexes_dropped);
+    try std.testing.expect(!try indexExists(&s, .sqlite, "ix_legacy"));
 }
 
 test "sync_schema 幂等（临时文件库）" {
