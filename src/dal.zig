@@ -2209,17 +2209,17 @@ pub const Dal = struct {
         _ = s.execute(sql, &.{}) catch |e| {
             if (self.opts.provider != .mysql) return e;
             if (isPrefixKeyTooLong(s.lastError())) {
-            // 只对「索引 DDL」做降级：建表语句里也可能出现 `varchar(191)`，那不是前缀，不能动。
-            if (indexOfIgnoreCase(sql, " index ") == null) return e;
-            const fallback = (stripMysqlIndexPrefixAlloc(self.gpa, sql) catch |strip_err| {
-                std.debug.print("[sync_schema] 去掉索引前缀失败（{s}）：{s}\n", .{ sql, @errorName(strip_err) });
-                return e;
-            }) orelse return e;
-            defer self.gpa.free(fallback);
-            std.debug.print(
-                "[sync_schema] 索引前缀超长（MySQL 1089，模型未声明长度而库里是短列），已去掉 ({d}) 重试：{s}\n",
-                .{ dialect.mysql_index_prefix_chars, sql },
-            );
+                // 只对「索引 DDL」做降级：建表语句里也可能出现 `varchar(191)`，那不是前缀，不能动。
+                if (indexOfIgnoreCase(sql, " index ") == null) return e;
+                const fallback = (stripMysqlIndexPrefixAlloc(self.gpa, sql) catch |strip_err| {
+                    std.debug.print("[sync_schema] 去掉索引前缀失败（{s}）：{s}\n", .{ sql, @errorName(strip_err) });
+                    return e;
+                }) orelse return e;
+                defer self.gpa.free(fallback);
+                std.debug.print(
+                    "[sync_schema] 索引前缀超长（MySQL 1089，模型未声明长度而库里是短列），已去掉 ({d}) 重试：{s}\n",
+                    .{ dialect.mysql_index_prefix_chars, sql },
+                );
                 _ = try s.execute(fallback, &.{});
                 return;
             }
@@ -2263,7 +2263,6 @@ pub const Dal = struct {
         );
         return true;
     }
-
 
     /// 删除「库里有、模型里没有」的列（`Migration=Full`）。
     fn dropExtraColumns(
@@ -2431,7 +2430,14 @@ pub const Dal = struct {
 
             const model_type = try self.opts.provider.fieldTypeAlloc(self.gpa, col);
             defer self.gpa.free(model_type);
-            if (typesEquivalent(model_type, db_col.type_text)) {
+            // SQLite 的类型名只是「亲和性声明」：`TEXT` / `nvarchar(50)` / `varchar(200)` / `clob`
+            // 同属 TEXT 亲和性，存储与比较行为完全一致。旧库由更早版本按 `text` 建表，
+            // 新版按 XCode 语义生成 `nvarchar(50)`，按字面比较会判「类型不一致」→ 满屏
+            // 「SQLite 需整表重建，属 Full 档，本次未执行」的假阳性，且永远无法收敛
+            // （SQLite 无长度语义，改列只能重建整表）。故 SQLite 一律按亲和性判等价。
+            const equivalent = typesEquivalent(model_type, db_col.type_text) or
+                (self.opts.provider == .sqlite and sqliteAffinityEquiv(model_type, db_col.type_text));
+            if (equivalent) {
                 if (!col.nullable and db_col.nullable) {
                     std.debug.print(
                         "[sync_schema] 注意：{s}.{s} 模型要求 NOT NULL，库里可空（驱动 {s}，现有类型 {s}）；" ++
@@ -3407,6 +3413,44 @@ fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
     return null;
 }
 
+/// SQLite 的「类型亲和性」（官方规则，判定顺序不可打乱）。
+///
+/// 依据：<https://www.sqlite.org/datatype3.html#determination_of_column_affinity>
+/// 1. 含 `INT` → INTEGER；2. 含 `CHAR` / `CLOB` / `TEXT` → TEXT；
+/// 3. 空或含 `BLOB` → BLOB；4. 含 `REAL` / `FLOA` / `DOUB` → REAL；5. 其它 → NUMERIC。
+const SqliteAffinity = enum { integer, text, blob, real, numeric };
+
+fn sqliteAffinityOf(type_text: []const u8) SqliteAffinity {
+    const t = std.mem.trim(u8, type_text, " \t\r\n");
+    if (t.len == 0) return .blob;
+    if (indexOfIgnoreCase(t, "INT") != null) return .integer;
+    if (indexOfIgnoreCase(t, "CHAR") != null or
+        indexOfIgnoreCase(t, "CLOB") != null or
+        indexOfIgnoreCase(t, "TEXT") != null) return .text;
+    if (indexOfIgnoreCase(t, "BLOB") != null) return .blob;
+    if (indexOfIgnoreCase(t, "REAL") != null or
+        indexOfIgnoreCase(t, "FLOA") != null or
+        indexOfIgnoreCase(t, "DOUB") != null) return .real;
+    return .numeric;
+}
+
+/// SQLite 下按**亲和性**判等价：SQLite 不校验长度/精度参数，
+/// `text` 与 `nvarchar(50)` / `varchar(200)` 完全同义，绝不该因此触发整表重建。
+fn sqliteAffinityEquiv(a: []const u8, b: []const u8) bool {
+    return sqliteAffinityOf(a) == sqliteAffinityOf(b);
+}
+
+test "SQLite 按亲和性判等价：TEXT 与 nvarchar(50) 不触发整表重建" {
+    // 本次实测的假阳性场景：旧库 `text`，模型按 XCode 语义生成 `nvarchar(50)`
+    try std.testing.expect(sqliteAffinityEquiv("nvarchar(50)", "TEXT"));
+    try std.testing.expect(sqliteAffinityEquiv("varchar(200)", "clob"));
+    try std.testing.expect(sqliteAffinityEquiv("bigint", "int"));
+    // 亲和性不同 → 仍是真差异，必须继续提示
+    try std.testing.expect(!sqliteAffinityEquiv("text", "int"));
+    try std.testing.expect(!sqliteAffinityEquiv("decimal(18,2)", "real"));
+    try std.testing.expect(!sqliteAffinityEquiv("bit", "int"));
+}
+
 fn typesEquivalent(model_type: []const u8, db_type: []const u8) bool {
     // 超长类型文本（真实库里几乎不会出现）直接判等价：宁可少改一次，也不要因截断
     // 造成「每轮同步都判定不一致」→ 反复 ALTER（那是会破坏生产的循环）
@@ -3877,13 +3921,16 @@ test "Migration=Full：SQLite 改列类型走整表重建，数据与索引保�
     const conn = try std.fmt.allocPrint(a, "Data Source={s};Provider=SQLite;Migration=Full", .{db_path});
     defer a.free(conn);
 
-    // 先用「Code 只有 20 长」的模型建表并写入一行
+    // 先用「Code 是整数列」的模型建表并写入一行（INTEGER 亲和性）。
+    // 注意：**不能再拿「字符串长度 20 → 50」当重建触发器** —— SQLite 不校验长度，
+    // `nvarchar(20)` 与 `nvarchar(50)` 同属 TEXT 亲和性，属等价（见 `sqliteAffinityEquiv`），
+    // 判为差异就会白白重建整表、丢掉视图/触发器。这里改用真正的亲和性差异：INTEGER → TEXT。
     {
         const xml =
             \\<EntityModel><Tables><Table Name="AlterT">
             \\  <Columns>
             \\    <Column Name="Id" DataType="Int32" Identity="True" PrimaryKey="True" />
-            \\    <Column Name="Code" DataType="String" Length="20" />
+            \\    <Column Name="Code" DataType="Int32" />
             \\  </Columns>
             \\  <Indexes><Index Columns="Code" /></Indexes>
             \\</Table></Tables></EntityModel>
@@ -3898,11 +3945,11 @@ test "Migration=Full：SQLite 改列类型走整表重建，数据与索引保�
 
         const t1 = try dal1.table("AlterT");
         _ = try t1.insert(&s1, &[_]@import("sqlbuild.zig").Field{
-            .{ .name = "Code", .value = .{ .text = "keep-me" } },
+            .{ .name = "Code", .value = .{ .text = "123" } },
         });
     }
 
-    // 再用「Code 变成 50 长」的模型同步：Full 档应改列
+    // 再用「Code 变成 50 长字符串」的模型同步：Full 档应改列（INTEGER → TEXT 亲和性真的变了）
     {
         const xml =
             \\<EntityModel><Tables><Table Name="AlterT">
@@ -3930,12 +3977,12 @@ test "Migration=Full：SQLite 改列类型走整表重建，数据与索引保�
         try std.testing.expectEqualStrings("nvarchar(50)", code.type_text);
         try std.testing.expect(!code.nullable);
 
-        // 数据没丢，索引也重建了
+        // 数据没丢（`INSERT SELECT` 按目标列 TEXT 亲和性把整数 123 转成文本），索引也重建了
         const t2 = try dal2.table("AlterT");
         try std.testing.expectEqual(@as(i64, 1), try t2.count(&s2, null));
         const rows = try s2.queryRows("SELECT Code FROM AlterT", &.{});
         try std.testing.expectEqual(@as(usize, 1), rows.len);
-        try std.testing.expectEqualStrings("keep-me", rows[0].values[0].text);
+        try std.testing.expectEqualStrings("123", rows[0].values[0].text);
 
         const idx = try existingIndexes(&s2, a, .sqlite, "AlterT");
         defer freeColumnNames(a, idx);
@@ -3948,6 +3995,66 @@ test "Migration=Full：SQLite 改列类型走整表重建，数据与索引保�
         // 再同步一次：幂等（不该反复重建）
         const r3 = try dal2.syncSchema(&s2);
         try std.testing.expectEqual(@as(usize, 0), r3.columns_altered);
+    }
+}
+
+test "SQLite 字符串长度差异不算差异：Full 档也不重建整表" {
+    const a = std.testing.allocator;
+
+    const db_path = try tempDbPath(a, "lenign");
+    defer a.free(db_path);
+    defer @import("zzig").File.DeleteQuiet(db_path);
+
+    const conn = try std.fmt.allocPrint(a, "Data Source={s};Provider=SQLite;Migration=Full", .{db_path});
+    defer a.free(conn);
+
+    // 旧库：Code = nvarchar(20)（更早版本建的），写一行
+    {
+        const xml =
+            \\<EntityModel><Tables><Table Name="LenT">
+            \\  <Columns>
+            \\    <Column Name="Id" DataType="Int32" Identity="True" PrimaryKey="True" />
+            \\    <Column Name="Code" DataType="String" Length="20" />
+            \\  </Columns>
+            \\</Table></Tables></EntityModel>
+        ;
+        const m1 = try EntityModel.parse(a, xml);
+        var dal1 = try Dal.initWithModel(a, conn, m1);
+        defer dal1.deinit();
+        var s1 = try dal1.openSession();
+        defer s1.deinit();
+        _ = try dal1.syncSchema(&s1);
+        const t1 = try dal1.table("LenT");
+        _ = try t1.insert(&s1, &[_]@import("sqlbuild.zig").Field{
+            .{ .name = "Code", .value = .{ .text = "keep-me" } },
+        });
+    }
+
+    // 模型改成 Length=50：SQLite 无长度语义 → 不算差异，Full 档也不该重建
+    {
+        const xml =
+            \\<EntityModel><Tables><Table Name="LenT">
+            \\  <Columns>
+            \\    <Column Name="Id" DataType="Int32" Identity="True" PrimaryKey="True" />
+            \\    <Column Name="Code" DataType="String" Length="50" />
+            \\  </Columns>
+            \\</Table></Tables></EntityModel>
+        ;
+        const m2 = try EntityModel.parse(a, xml);
+        var dal2 = try Dal.initWithModel(a, conn, m2);
+        defer dal2.deinit();
+        var s2 = try dal2.openSession();
+        defer s2.deinit();
+
+        const r2 = try dal2.syncSchema(&s2);
+        try std.testing.expectEqual(@as(usize, 0), r2.columns_altered);
+
+        // 库里的声明仍是 nvarchar(20)（SQLite 不校验，无需改），数据原样
+        const infos = try existingColumnInfos(&s2, a, .sqlite, "LenT");
+        defer freeExistingColumns(a, infos);
+        try std.testing.expectEqualStrings("nvarchar(20)", findExistingColumn(infos, "Code").?.type_text);
+        const rows = try s2.queryRows("SELECT Code FROM LenT", &.{});
+        try std.testing.expectEqualStrings("keep-me", rows[0].values[0].text);
     }
 }
 
