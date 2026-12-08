@@ -1382,7 +1382,7 @@ pub const Dal = struct {
             self.gpa.free(stmts);
         }
         for (stmts) |stmt| {
-            self.execIndexDdl(&s, stmt) catch |e| {
+            self.execIndexDdl(&s, stmt, null) catch |e| {
                 std.debug.print(
                     "[zcode] 分片建表失败：{s}#{s}\n  SQL: {s}\n  错误: {s}\n",
                     .{ shard_model.conn_name, shard_model.table_name, stmt, s.lastError() },
@@ -1787,6 +1787,241 @@ pub const Dal = struct {
         });
     }
 
+    /// 一次性字段升级：把库里**大文本**的 `String` 列缩窄成模型生效长度（`varchar(n)`）。
+    ///
+    /// 场景：旧版把「模型没写 Length」的 String 建成 `longtext`，而 C# XCode 建的是 `varchar(50)`。
+    /// 模型语义已对齐（`effectiveLength`），但**存量库**仍是 longtext。本函数负责安全升级：
+    /// 1. `MAX(CHAR_LENGTH(col))` 预检：数据超过目标长度的列**不缩**（不截断、不报错）；
+    /// 2. 缩窄前删掉该列上的索引（前缀索引 `col(191)` 会让 MODIFY 报 1089），改完按**原定义**重建；
+    /// 3. 逐列返回结果；**不删列、不动可空性、不动无关索引**（区别于 `syncSchema(Full)`）。
+    ///
+    /// 方言：SQLite 无长度语义，直接返回空；其余按 `fieldTypeAlloc` + `alterColumnAlloc` 执行。
+    ///
+    /// 建议通过 [`applySchemaMigrations`] 作为一条带版本号的迁移调用（见 `SchemaMigration`），
+    /// 这样同一次升级只会执行一次，后续版本可继续叠加。
+    pub fn upgradeStringColumns(self: *Dal, s: *Session, alloc: std.mem.Allocator) ![]ColumnUpgrade {
+        var out: std.ArrayListUnmanaged(ColumnUpgrade) = .empty;
+        errdefer {
+            for (out.items) |u| freeColumnUpgrade(alloc, u);
+            out.deinit(alloc);
+        }
+        if (self.opts.provider == .sqlite) return try out.toOwnedSlice(alloc);
+
+        for (self.model.tables) |*t| {
+            if (t.is_view) continue;
+            // 只处理归属当前会话连接的表（跨库表请对相应连接单独调用）
+            const conn = self.model.tableConn(t);
+            const on_main = conn == null or std.ascii.eqlIgnoreCase(conn.?, self.connName());
+            if (!on_main) continue;
+
+            const infos = existingColumnInfos(s, self.gpa, self.opts.provider, t.effectiveTableName()) catch continue;
+            defer freeExistingColumns(self.gpa, infos);
+
+            for (t.columns) |col| {
+                if (col.data_type != .string) continue;
+                const target = col.effectiveLength();
+                if (target <= 0) continue; // 显式 Text：保持不限长
+                const col_name = t.effectiveColumnName(@constCast(&col));
+                const db_col = findExistingColumn(infos, col_name) orelse continue;
+                if (!isTextualDbType(db_col.type_text)) continue; // 已经是 varchar(n)
+
+                const model_type = try self.opts.provider.fieldTypeAlloc(self.gpa, col);
+                defer self.gpa.free(model_type);
+                var max_len: ?i64 = null;
+                if (maxCharLengthAlloc(s, self.gpa, self.opts.provider, t.effectiveTableName(), col_name)) |m| {
+                    max_len = m;
+                } else |e| {
+                    try out.append(alloc, try makeUpgrade(alloc, t.name, col_name, db_col.type_text, model_type, null, .failed, @errorName(e)));
+                    continue;
+                }
+                if (max_len) |m| {
+                    if (m > target) {
+                        try out.append(alloc, try makeUpgrade(alloc, t.name, col_name, db_col.type_text, model_type, m, .skipped_too_long, ""));
+                        continue;
+                    }
+                }
+
+                // 1) 先挪走该列上的索引（前缀索引会让 MODIFY 报 1089），记录定义以便重建
+                var dropped: std.ArrayListUnmanaged(ExistingIndex) = .empty;
+                defer {
+                    for (dropped.items) |d| {
+                        self.gpa.free(d.name);
+                        for (d.columns) |c| self.gpa.free(c);
+                        self.gpa.free(d.columns);
+                    }
+                    dropped.deinit(self.gpa);
+                }
+                if (try existingIndexSpecs(s, self.gpa, self.opts.provider, t.effectiveTableName())) |specs| {
+                    defer freeIndexSpecs(self.gpa, specs);
+                    for (specs) |e| {
+                        if (e.columns.len == 0) continue;
+                        if (!indexHasColumn(e.columns, col_name)) continue;
+                        var rep = SchemaReport{};
+                        self.dropIndexByName(s, t, e.name, true, &rep) catch |err| {
+                            std.debug.print("[upgrade] 删索引失败：{s}.{s}（{s}）\n", .{ t.name, e.name, @errorName(err) });
+                            continue;
+                        };
+                        const cols_copy = try self.gpa.alloc([]const u8, e.columns.len);
+                        for (e.columns, 0..) |c, i| cols_copy[i] = try self.gpa.dupe(u8, c);
+                        try dropped.append(self.gpa, .{
+                            .name = try self.gpa.dupe(u8, e.name),
+                            .unique = e.unique,
+                            .columns = cols_copy,
+                        });
+                    }
+                }
+
+                // 2) 改列；失败也要把索引按原定义补回去
+                var ok = true;
+                var fail_msg: []const u8 = "";
+                if (try self.opts.provider.alterColumnAlloc(self.gpa, t, col)) |alter_sql| {
+                    defer self.gpa.free(alter_sql);
+                    _ = s.execute(alter_sql, &.{}) catch |err| {
+                        ok = false;
+                        fail_msg = @errorName(err);
+                        std.debug.print("[upgrade] 缩窄失败：{s}.{s}\n  SQL: {s}\n  错误: {s}\n", .{ t.name, col_name, alter_sql, s.lastError() });
+                    };
+                } else {
+                    ok = false;
+                    fail_msg = "方言不支持改列";
+                }
+
+                // 3) 重建索引（按原定义；`createIndexAlloc` 按当前列类型生成整列索引）
+                for (dropped.items) |d| {
+                    const idx = model.IndexMeta{ .name = d.name, .columns = d.columns, .unique = d.unique };
+                    if (try self.opts.provider.createIndexAlloc(self.gpa, t, idx)) |sql| {
+                        defer self.gpa.free(sql);
+                        self.execIndexDdl(s, sql, t.effectiveTableName()) catch |err| {
+                            std.debug.print("[upgrade] 重建索引失败：{s}.{s}（{s}）\n  SQL: {s}\n  错误: {s}\n", .{ t.name, d.name, @errorName(err), sql, s.lastError() });
+                        };
+                    }
+                }
+
+                try out.append(alloc, try makeUpgrade(alloc, t.name, col_name, db_col.type_text, model_type, max_len, if (ok) .upgraded else .failed, fail_msg));
+            }
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
+    /// 结构版本表名（固定放在业务库里；不存在时自动创建）。
+    pub const schema_history_table = "__ZCodeSchemaHistory";
+
+    /// 执行「带版本号的结构迁移」：只跑 `version > 当前记录` 的步骤，跑完记一行历史。
+    ///
+    /// 用法（消费方固定这样写，**不要**再写一次性升级代码）：
+    /// ```zig
+    /// const steps = [_]zcode.dal.SchemaMigration{
+    ///     .{ .version = 1, .name = "String 长文本列缩窄", .apply = v1.apply },
+    /// };
+    /// const applied = try dal.applySchemaMigrations(&s, alloc, &steps);
+    /// ```
+    ///
+    /// 语义：
+    /// - **幂等**：已记录的版本不再执行；步骤内部仍要尽量幂等（DDL 用 IF NOT EXISTS / 幂等错误判定）；
+    /// - **失败即停**：某一步失败 → 抛错、不记录该版本，下次启动会重试；
+    /// - **并发安全**：历史表 `Version` 是主键，两个实例同时跑到同一步时，后到者插入冲突 → 视为已完成；
+    /// - **可累积**：以后加结构变更只需追加 `version` 更大的步骤，老库会从当前版本逐级补上。
+    pub fn applySchemaMigrations(
+        self: *Dal,
+        s: *Session,
+        alloc: std.mem.Allocator,
+        steps: []const SchemaMigration,
+    ) ![]AppliedMigration {
+        try self.ensureSchemaHistory(s);
+        const current = try self.currentSchemaVersion(s, alloc);
+
+        var applied: std.ArrayListUnmanaged(AppliedMigration) = .empty;
+        errdefer applied.deinit(alloc);
+
+        for (steps) |step| {
+            if (step.version <= current) continue;
+            try step.apply(self, s, alloc);
+            self.recordSchemaVersion(s, step) catch |e| {
+                // 并发：另一个实例已写入同一版本 → 目标已达成
+                if (isIdempotentInsertError(s.lastError())) {
+                    std.debug.print("[migration] v{d} 已由其它实例记录，跳过\n", .{step.version});
+                } else {
+                    std.debug.print("[migration] 记录 v{d}（{s}）失败：{s}\n  错误: {s}\n", .{ step.version, step.name, @errorName(e), s.lastError() });
+                    return e;
+                }
+            };
+            try applied.append(alloc, .{ .version = step.version, .name = step.name });
+        }
+        return try applied.toOwnedSlice(alloc);
+    }
+
+    /// 当前结构版本（历史表不存在 / 无记录 = 0）。
+    pub fn schemaVersion(self: *Dal) !i32 {
+        var s = try self.openSession();
+        defer s.deinit();
+        try self.ensureSchemaHistory(&s);
+        return self.currentSchemaVersion(&s, self.gpa);
+    }
+
+    fn ensureSchemaHistory(self: *Dal, s: *Session) !void {
+        if (try tableExists(s, self.opts.provider, schema_history_table)) return;
+        const q = try self.opts.provider.quoteAlloc(self.gpa, schema_history_table);
+        defer self.gpa.free(q);
+        const q_ver = try self.opts.provider.quoteAlloc(self.gpa, "Version");
+        defer self.gpa.free(q_ver);
+        const q_name = try self.opts.provider.quoteAlloc(self.gpa, "Name");
+        defer self.gpa.free(q_name);
+        const q_time = try self.opts.provider.quoteAlloc(self.gpa, "ApplyTime");
+        defer self.gpa.free(q_time);
+        const sql = try std.fmt.allocPrint(
+            self.gpa,
+            "CREATE TABLE {s} ({s} INT NOT NULL PRIMARY KEY, {s} VARCHAR(200), {s} VARCHAR(30))",
+            .{ q, q_ver, q_name, q_time },
+        );
+        defer self.gpa.free(sql);
+        _ = s.execute(sql, &.{}) catch |e| {
+            if (isIdempotentDdlError(s.lastError())) return;
+            std.debug.print("[migration] 创建结构版本表失败：{s}\n  错误: {s}\n", .{ sql, s.lastError() });
+            return e;
+        };
+    }
+
+    fn currentSchemaVersion(self: *Dal, s: *Session, alloc: std.mem.Allocator) !i32 {
+        const q = try self.opts.provider.quoteAlloc(self.gpa, schema_history_table);
+        defer self.gpa.free(q);
+        const q_ver = try self.opts.provider.quoteAlloc(self.gpa, "Version");
+        defer self.gpa.free(q_ver);
+        const sql = try std.fmt.allocPrint(self.gpa, "SELECT MAX({s}) AS v FROM {s}", .{ q_ver, q });
+        defer self.gpa.free(sql);
+        _ = alloc;
+        const rows = try s.queryRows(sql, &.{});
+        if (rows.len == 0 or rows[0].values.len == 0) return 0;
+        return @intCast(rows[0].values[0].asI64() orelse 0);
+    }
+
+    fn recordSchemaVersion(self: *Dal, s: *Session, step: SchemaMigration) !void {
+        const q = try self.opts.provider.quoteAlloc(self.gpa, schema_history_table);
+        defer self.gpa.free(q);
+        const q_ver = try self.opts.provider.quoteAlloc(self.gpa, "Version");
+        defer self.gpa.free(q_ver);
+        const q_name = try self.opts.provider.quoteAlloc(self.gpa, "Name");
+        defer self.gpa.free(q_name);
+        const q_time = try self.opts.provider.quoteAlloc(self.gpa, "ApplyTime");
+        defer self.gpa.free(q_time);
+        const sql = try std.fmt.allocPrint(
+            self.gpa,
+            "INSERT INTO {s} ({s}, {s}, {s}) VALUES (?, ?, ?)",
+            .{ q, q_ver, q_name, q_time },
+        );
+        defer self.gpa.free(sql);
+        var stamp_buf: [24]u8 = undefined;
+        const stamp = std.fmt.bufPrint(
+            &stamp_buf,
+            "{d}",
+            .{@divTrunc(@import("zzig").compat.nanoTimestamp(), @as(i128, std.time.ns_per_s))},
+        ) catch "";
+        _ = try s.execute(sql, &.{
+            .{ .int = @intCast(step.version) },
+            .{ .text = step.name },
+            .{ .text = stamp },
+        });
+    }
+
     /// 表是否通过连接过滤（规则与 Rust `sync_schema_inner` 一致）。
     fn tablePassesFilter(t: *const model.TableMeta, f: ConnFilter) bool {
         const own = t.conn_name orelse return f.include_model_level;
@@ -1877,7 +2112,7 @@ pub const Dal = struct {
                 }
                 if (execute_ddl) {
                     for (stmts) |stmt| {
-                        self.execIndexDdl(s, stmt) catch |e| {
+                        self.execIndexDdl(s, stmt, null) catch |e| {
                             std.debug.print("[sync_schema] 建表失败：{s}\n  SQL: {s}\n  错误: {s}\n", .{ t.name, stmt, s.lastError() });
                             return e;
                         };
@@ -1937,7 +2172,7 @@ pub const Dal = struct {
                 }
 
                 if (execute_ddl) {
-                    self.execIndexDdl(s, idx_sql) catch |e| {
+                    self.execIndexDdl(s, idx_sql, t.effectiveTableName()) catch |e| {
                         std.debug.print("[sync_schema] 建索引失败：{s}.{s}\n  SQL: {s}\n  错误: {s}\n", .{ t.name, idx_name, idx_sql, s.lastError() });
                         return e;
                     };
@@ -1970,9 +2205,10 @@ pub const Dal = struct {
     /// `syncSchema` **不改列类型**，于是前缀比列还长 → `ERROR 1089 Incorrect prefix key`。
     /// 降级去掉前缀：短列整列建索引能成功；真是 TEXT/BLOB 时原 DDL 本就不会报 1089
     /// （那种情况去前缀会报 1170，属真错误，照常抛出）。
-    fn execIndexDdl(self: *Dal, s: *Session, sql: []const u8) !void {
+    fn execIndexDdl(self: *Dal, s: *Session, sql: []const u8, table_name: ?[]const u8) !void {
         _ = s.execute(sql, &.{}) catch |e| {
-            if (self.opts.provider != .mysql or !isPrefixKeyTooLong(s.lastError())) return e;
+            if (self.opts.provider != .mysql) return e;
+            if (isPrefixKeyTooLong(s.lastError())) {
             // 只对「索引 DDL」做降级：建表语句里也可能出现 `varchar(191)`，那不是前缀，不能动。
             if (indexOfIgnoreCase(sql, " index ") == null) return e;
             const fallback = (stripMysqlIndexPrefixAlloc(self.gpa, sql) catch |strip_err| {
@@ -1984,10 +2220,50 @@ pub const Dal = struct {
                 "[sync_schema] 索引前缀超长（MySQL 1089，模型未声明长度而库里是短列），已去掉 ({d}) 重试：{s}\n",
                 .{ dialect.mysql_index_prefix_chars, sql },
             );
-            _ = try s.execute(fallback, &.{});
-            return;
+                _ = try s.execute(fallback, &.{});
+                return;
+            }
+
+            if (isKeyLengthExceeded(s.lastError())) {
+                const tname = table_name orelse return e;
+                if (!self.relaxRowFormat(s, tname)) return e;
+                _ = try s.execute(sql, &.{});
+                return;
+            }
+            return e;
         };
     }
+    /// 把表行格式改成 `DYNAMIC`（仅 MySQL），突破 `COMPACT`/`REDUNDANT` 的 767 字节索引键上限。
+    ///
+    /// `ALTER TABLE ... ROW_FORMAT=DYNAMIC` **不改数据、不改列语义**，只让索引键上限从 767
+    /// 提升到 3072 字节（还需服务端 `innodb_large_prefix=ON`，MySQL 5.7+/8 默认开启）。
+    /// 失败（MyISAM / 5.6 Antelope / 无 ALTER 权限）返回 `false`，由调用方按原错误交人工；
+    /// 具体原因打日志（不吞）。
+    fn relaxRowFormat(self: *Dal, s: *Session, table_name: []const u8) bool {
+        const quoted = self.opts.provider.quoteAlloc(self.gpa, table_name) catch |e| {
+            std.debug.print("[sync_schema] 行格式调整跳过（引用表名失败 {s}）：{s}\n", .{ table_name, @errorName(e) });
+            return false;
+        };
+        defer self.gpa.free(quoted);
+        const sql = std.fmt.allocPrint(self.gpa, "ALTER TABLE {s} ROW_FORMAT=DYNAMIC", .{quoted}) catch |e| {
+            std.debug.print("[sync_schema] 行格式调整跳过（拼 SQL 失败 {s}）：{s}\n", .{ table_name, @errorName(e) });
+            return false;
+        };
+        defer self.gpa.free(sql);
+        _ = s.execute(sql, &.{}) catch {
+            std.debug.print(
+                "[sync_schema] 行格式调整失败（{s}），按原错误交人工：{s}\n  SQL: {s}\n",
+                .{ table_name, s.lastError(), sql },
+            );
+            return false;
+        };
+        std.debug.print(
+            "[sync_schema] 表 {s} 行格式已改为 DYNAMIC（原 COMPACT/REDUNDANT 的 767 字节索引键上限不够用），已重试建索引\n",
+            .{table_name},
+        );
+        return true;
+    }
+
 
     /// 删除「库里有、模型里没有」的列（`Migration=Full`）。
     fn dropExtraColumns(
@@ -2337,6 +2613,143 @@ fn modelHasColumn(t: *const model.TableMeta, name: []const u8) bool {
 }
 
 /// 读取现有索引名（SQLite：`PRAGMA index_list`；MySQL：`information_schema.statistics`）。
+/// 一条「结构迁移」步骤（带版本号）。
+///
+/// 消费方只在启动时声明一个**有序、只追加**的步骤数组交给
+/// [`Dal.applySchemaMigrations`]；库负责记录已执行版本、只跑增量。
+/// 绝不删改历史步骤的 `version`（否则老库会跳过或重跑）。
+pub const SchemaMigration = struct {
+    /// 版本号（从 1 开始，严格递增）
+    version: i32,
+    /// 说明（写进历史表，便于运维核对）
+    name: []const u8,
+    /// 执行体：拿到 Dal/Session/allocator；**必须尽量幂等**（可能因上次失败而重跑）
+    apply: *const fn (dal: *Dal, s: *Session, alloc: std.mem.Allocator) anyerror!void,
+};
+
+/// 本次实际执行的迁移（供日志/接口返回）。
+pub const AppliedMigration = struct {
+    version: i32,
+    name: []const u8,
+};
+
+/// 字段升级的逐列结果（[`Dal.upgradeStringColumns`] 返回）。
+pub const ColumnUpgradeStatus = enum {
+    /// 已由大文本缩窄成 `varchar(n)`
+    upgraded,
+    /// 数据里有超过目标长度的值 → 不缩（避免截断），需先清理数据
+    skipped_too_long,
+    /// 执行失败（DDL 报错；索引已按原定义恢复）
+    failed,
+};
+
+pub const ColumnUpgrade = struct {
+    table: []const u8,
+    column: []const u8,
+    from_type: []const u8,
+    to_type: []const u8,
+    /// 升级前该列的最大字符长度（无行/读不到时为 null）
+    max_len: ?i64 = null,
+    status: ColumnUpgradeStatus,
+    /// 失败原因（成功/跳过时为空）
+    message: []const u8 = "",
+};
+
+fn makeUpgrade(
+    alloc: std.mem.Allocator,
+    table: []const u8,
+    column: []const u8,
+    from_type: []const u8,
+    to_type: []const u8,
+    max_len: ?i64,
+    status: ColumnUpgradeStatus,
+    message: []const u8,
+) !ColumnUpgrade {
+    return .{
+        .table = try alloc.dupe(u8, table),
+        .column = try alloc.dupe(u8, column),
+        .from_type = try alloc.dupe(u8, from_type),
+        .to_type = try alloc.dupe(u8, to_type),
+        .max_len = max_len,
+        .status = status,
+        .message = try alloc.dupe(u8, message),
+    };
+}
+
+fn freeColumnUpgrade(alloc: std.mem.Allocator, u: ColumnUpgrade) void {
+    alloc.free(u.table);
+    alloc.free(u.column);
+    alloc.free(u.from_type);
+    alloc.free(u.to_type);
+    alloc.free(u.message);
+}
+
+/// 释放 [`Dal.upgradeStringColumns`] 的结果（用同一个 alloc）。
+pub fn freeColumnUpgrades(alloc: std.mem.Allocator, list: []ColumnUpgrade) void {
+    for (list) |u| freeColumnUpgrade(alloc, u);
+    alloc.free(list);
+}
+
+/// INSERT 撞唯一键（并发实例同时记录同一版本）→ 视为「目标状态已达成」。
+fn isIdempotentInsertError(msg: []const u8) bool {
+    const needles = [_][]const u8{
+        "unique constraint failed",
+        "duplicate entry",
+        "duplicate key",
+        "违反唯一约束",
+    };
+    for (needles) |needle| {
+        if (indexOfIgnoreCase(msg, needle) != null) return true;
+    }
+    return false;
+}
+
+/// 库里的类型是否「大文本」（需要缩窄成 varchar 的那种）。
+///
+/// 覆盖：`text`/`tinytext`/`mediumtext`/`longtext`/`ntext`、`clob`/`nclob`、
+/// `nvarchar(max)`/`varchar(max)`。`varchar(n)`/`nvarchar(n)` 返回 false。
+fn isTextualDbType(type_text: []const u8) bool {
+    var buf: [96]u8 = undefined;
+    if (type_text.len > buf.len) return false;
+    const s = std.ascii.lowerString(buf[0..type_text.len], type_text);
+    if (std.mem.indexOf(u8, s, "text") != null) return true;
+    if (std.mem.indexOf(u8, s, "clob") != null) return true;
+    if (std.mem.startsWith(u8, s, "nvarchar(max)")) return true;
+    if (std.mem.startsWith(u8, s, "varchar(max)")) return true;
+    return false;
+}
+
+fn indexHasColumn(cols: []const []const u8, name: []const u8) bool {
+    for (cols) |c| {
+        if (std.ascii.eqlIgnoreCase(c, name)) return true;
+    }
+    return false;
+}
+
+/// 读某列当前数据的最大字符长度（`MAX(CHAR_LENGTH(col))`；无行时为 null）。
+fn maxCharLengthAlloc(
+    s: *Session,
+    gpa: std.mem.Allocator,
+    kind: dialect.DatabaseKind,
+    table_name: []const u8,
+    column_name: []const u8,
+) !?i64 {
+    const q_tbl = try kind.quoteAlloc(gpa, table_name);
+    defer gpa.free(q_tbl);
+    const q_col = try kind.quoteAlloc(gpa, column_name);
+    defer gpa.free(q_col);
+    const len_fn: []const u8 = switch (kind) {
+        .sqlserver => "LEN",
+        .oracle, .dameng, .db2 => "LENGTH",
+        else => "CHAR_LENGTH",
+    };
+    const sql = try std.fmt.allocPrint(gpa, "SELECT MAX({s}({s})) AS m FROM {s}", .{ len_fn, q_col, q_tbl });
+    defer gpa.free(sql);
+    const rows = try s.queryRows(sql, &.{});
+    if (rows.len == 0 or rows[0].values.len == 0) return null;
+    return rows[0].values[0].asI64();
+}
+
 /// 现有索引的完整描述：**按列组合**判定等价（对齐 Rust `Pek.RCode::catalog::read_indexes`）。
 ///
 /// 为什么要读列而不是只看名字：C# / 历史版本建的索引名不一定等于 Zig 生成的
@@ -2957,6 +3370,14 @@ fn isPrefixKeyTooLong(msg: []const u8) bool {
     return indexOfIgnoreCase(msg, "1089") != null or indexOfIgnoreCase(msg, "incorrect prefix key") != null;
 }
 
+/// MySQL 1071：索引键超过**行格式**允许的长度（`COMPACT`/`REDUNDANT` 只有 767 字节）。
+///
+/// 与 1089（前缀比列还长，SQL 写错）不同：1071 是「列本身加起来就超过行格式上限」，
+/// 改 SQL 解决不了 → 由 [`Dal.relaxRowFormat`] 放开行格式后重试。
+fn isKeyLengthExceeded(msg: []const u8) bool {
+    return indexOfIgnoreCase(msg, "1071") != null or indexOfIgnoreCase(msg, "specified key was too long") != null;
+}
+
 /// 去掉 MySQL 索引 DDL 里的 `(191)` 前缀（1089 降级重试用；对齐 Rust `strip_mysql_index_prefix`）。
 ///
 /// 例：`... ON \`T\` (\`AccessId\`(191))` → `... ON \`T\` (\`AccessId\`)`；多列索引里的每个
@@ -3285,6 +3706,76 @@ test "sync_schema：索引按列组合对齐（同列不同名保留 / 冗余与
     try std.testing.expect(!try indexExists(&s, .sqlite, "ix_legacy"));
 }
 
+const MigTestSteps = struct {
+    fn v1(dal: *Dal, s: *Session, alloc: std.mem.Allocator) anyerror!void {
+        _ = dal;
+        _ = alloc;
+        _ = try s.execute("CREATE TABLE IF NOT EXISTS \"M1\" (\"Id\" INT PRIMARY KEY)", &.{});
+    }
+    fn v2(dal: *Dal, s: *Session, alloc: std.mem.Allocator) anyerror!void {
+        _ = dal;
+        _ = alloc;
+        _ = try s.execute("CREATE TABLE IF NOT EXISTS \"M2\" (\"Id\" INT PRIMARY KEY)", &.{});
+    }
+};
+
+test "结构版本：只跑增量、写历史、幂等、可回退重跑" {
+    const a = std.testing.allocator;
+    const db_path = try tempDbPath(a, "schemav");
+    defer a.free(db_path);
+    defer @import("zzig").File.DeleteQuiet(db_path);
+
+    const m = try EntityModel.parse(a, "<EntityModel><Tables/></EntityModel>");
+    const conn = try std.fmt.allocPrint(a, "Data Source={s};Provider=SQLite", .{db_path});
+    defer a.free(conn);
+    var dal = try Dal.initWithModel(a, conn, m);
+    defer dal.deinit();
+    var s = try dal.openSession();
+    defer s.deinit();
+
+    const steps = [_]SchemaMigration{
+        .{ .version = 1, .name = "v1", .apply = MigTestSteps.v1 },
+        .{ .version = 2, .name = "v2", .apply = MigTestSteps.v2 },
+    };
+
+    const first = try dal.applySchemaMigrations(&s, a, &steps);
+    defer a.free(first);
+    try std.testing.expectEqual(@as(usize, 2), first.len);
+    try std.testing.expect(try tableExists(&s, .sqlite, "M1"));
+    try std.testing.expect(try tableExists(&s, .sqlite, "M2"));
+
+    // 幂等：再跑不执行任何步骤
+    const again = try dal.applySchemaMigrations(&s, a, &steps);
+    defer a.free(again);
+    try std.testing.expectEqual(@as(usize, 0), again.len);
+
+    // 模拟「老库只到 v1」：删掉 v2 记录后再跑，只补 v2（步骤自身幂等 → IF NOT EXISTS）
+    _ = try s.execute("DELETE FROM \"__ZCodeSchemaHistory\" WHERE \"Version\" = 2", &.{});
+    const third = try dal.applySchemaMigrations(&s, a, &steps);
+    defer a.free(third);
+    try std.testing.expectEqual(@as(usize, 1), third.len);
+    try std.testing.expectEqual(@as(i32, 2), third[0].version);
+}
+
+test "字段升级：SQLite 无长度语义 → 返回空（不报错）" {
+    const a = std.testing.allocator;
+    const db_path = try tempDbPath(a, "upg");
+    defer a.free(db_path);
+    defer @import("zzig").File.DeleteQuiet(db_path);
+
+    const m = try EntityModel.parse(a, "<EntityModel><Tables/></EntityModel>");
+    const conn = try std.fmt.allocPrint(a, "Data Source={s};Provider=SQLite", .{db_path});
+    defer a.free(conn);
+    var dal = try Dal.initWithModel(a, conn, m);
+    defer dal.deinit();
+    var s = try dal.openSession();
+    defer s.deinit();
+
+    const ups = try dal.upgradeStringColumns(&s, a);
+    defer freeColumnUpgrades(a, ups);
+    try std.testing.expectEqual(@as(usize, 0), ups.len);
+}
+
 test "sync_schema 幂等（临时文件库）" {
     const a = std.testing.allocator;
 
@@ -3537,4 +4028,15 @@ test "mapToOf：大小写不敏感取别名" {
     try std.testing.expect(mapToOf("Provider=MySQL;Server=x") == null);
     // 键名大小写不敏感；值原样返回（由调用方自己 decide 大小写）
     try std.testing.expect(std.ascii.eqlIgnoreCase("Log", mapToOf("mapto= log ").?));
+}
+
+test "MySQL 1071 与 1089 是两种错误：识别分开，兜底动作才不会串" {
+    // 1071：索引键超过行格式上限（COMPACT/REDUNDANT 767 字节）→ 放开行格式后重试
+    try std.testing.expect(isKeyLengthExceeded("ERROR 1071 (42000): Specified key was too long; max key length is 767 bytes"));
+    try std.testing.expect(!isPrefixKeyTooLong("ERROR 1071 (42000): Specified key was too long; max key length is 767 bytes"));
+    // 1089：前缀比列还长 → 去掉 (191) 后重试
+    try std.testing.expect(isPrefixKeyTooLong("ERROR 1089 Incorrect prefix key"));
+    try std.testing.expect(!isKeyLengthExceeded("ERROR 1089 Incorrect prefix key"));
+    // 其它错误不能被当成 1071（否则会去 ALTER 行格式，白改一张表）
+    try std.testing.expect(!isKeyLengthExceeded("ERROR 1062 Duplicate entry 'a' for key 'ix'"));
 }
