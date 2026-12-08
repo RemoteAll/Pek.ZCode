@@ -798,24 +798,46 @@ fn parseTable(a: std.mem.Allocator, e: *const zzig.xml.Dom.Element) !TableMeta {
     return table;
 }
 
+/// `RawType` 是否为「不限长文本族」（`text` / `longtext` / `mediumtext` / `tinytext` / `ntext` / `clob`）。
+///
+/// 本仓库 `Model.xml` 用 `DataType="String" RawType="text" Length="0"` 表达大文本
+/// （如 `SysMenu.Auth` / `SysMenu.Url`），漏识别就会被当成默认 50 → `varchar(50)` → **1406**。
+fn isTextualRawType(raw: []const u8) bool {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(t, "text") or
+        std.ascii.eqlIgnoreCase(t, "longtext") or
+        std.ascii.eqlIgnoreCase(t, "mediumtext") or
+        std.ascii.eqlIgnoreCase(t, "tinytext") or
+        std.ascii.eqlIgnoreCase(t, "ntext") or
+        std.ascii.eqlIgnoreCase(t, "clob");
+}
+
 fn parseColumn(a: std.mem.Allocator, e: *const zzig.xml.Dom.Element, table_name: []const u8) !ColumnMeta {
     _ = table_name;
     const name = attrString(e, "Name") orelse return error.InvalidModel;
     const type_text = attrString(e, "DataType") orelse return error.InvalidModel;
     const data_type = DataType.fromName(type_text) catch return error.InvalidModel;
 
-    // 显式 `Text` 与 `String` 都映射到 `.string`，但建表语义相反：
-    // `String` 未写 Length → XCode 默认 50（varchar）；`Text` → 不限长（longtext）。
-    // 用 `length = -1` 记住「显式 Text」，否则 applyCsharpColumnDefaults 会把长文本列缩成 50。
+    // 显式「不限长文本」的三种写法（XCode 语义，必须全部识别）：
+    //   ① `DataType="Text"`；
+    //   ② `DataType="String" RawType="text"`（本仓库 `Model.xml` 的常用写法，如 `SysMenu.Auth` / `Url`）；
+    //   ③ `Length="0"`（明确不限长，区别于「未写 Length」= 默认 50）。
+    // 漏掉 ② 或 ③ 会把长文本列当默认 50 → MySQL 建 `varchar(50)` → 写入 200+ 字符 JSON 时报
+    // **1406 Data too long**（2026-12-08 线上 `DH_SysMenu` 插入失败即此）。
+    const len_attr = attrString(e, "Length");
     const declared_len = attrI32(e, "Length");
-    const is_text = std.ascii.eqlIgnoreCase(std.mem.trim(u8, type_text, " \t\r\n"), "text");
+    const raw_type_text = attrString(e, "RawType");
+    const unlimited = declared_len <= 0 and
+        (std.ascii.eqlIgnoreCase(std.mem.trim(u8, type_text, " \t\r\n"), "text") or
+            (raw_type_text != null and isTextualRawType(raw_type_text.?)) or
+            len_attr != null);
 
     var col = ColumnMeta{
         .name = name,
         .column_name = attrString(e, "ColumnName"),
         .data_type = data_type,
         .raw_type = attrString(e, "RawType"),
-        .length = if (declared_len > 0) declared_len else if (is_text) -1 else declared_len,
+        .length = if (unlimited) -1 else declared_len,
         .precision = attrI32(e, "Precision"),
         .scale = attrI32(e, "Scale"),
         .identity = attrBool(e, "Identity"),
@@ -1225,4 +1247,35 @@ test "实体并入：幂等（重复并两次不产生重复列/索引）" {
     const config = m.table("Config") orelse return error.MissingConfig;
     try std.testing.expectEqual(@as(usize, 3), config.columns.len);
     try std.testing.expectEqual(@as(usize, 1), config.indexes.len);
+}
+
+test "长度语义：String 未写 Length=50；RawType=text / Length=0 / DataType=Text 均不限长" {
+    const a = std.testing.allocator;
+    const xml =
+        \\<EntityModel><Tables><Table Name="T">
+        \\  <Columns>
+        \\    <Column Name="A" DataType="String" />
+        \\    <Column Name="B" DataType="String" RawType="text" Length="0" />
+        \\    <Column Name="C" DataType="String" Length="0" />
+        \\    <Column Name="D" DataType="Text" />
+        \\    <Column Name="E" DataType="String" Length="200" />
+        \\    <Column Name="F" DataType="String" RawType="longtext" />
+        \\  </Columns>
+        \\</Table></Tables></EntityModel>
+    ;
+    var m = try EntityModel.parse(a, xml);
+    defer m.deinit();
+    const t = m.table("T") orelse return error.MissingTable;
+    // 未写 Length → XCode 默认 50（建 varchar(50)）
+    try std.testing.expectEqual(@as(i32, 50), t.column("A").?.effectiveLength());
+    // `RawType="text"`（本仓库 Model.xml 的写法）+ Length="0" → 不限长（这正是 1406 的根因）
+    try std.testing.expectEqual(@as(i32, 0), t.column("B").?.effectiveLength());
+    // 只写 Length="0" → 不限长（XCode 约定，区别于「未写」）
+    try std.testing.expectEqual(@as(i32, 0), t.column("C").?.effectiveLength());
+    // 显式 DataType="Text"
+    try std.testing.expectEqual(@as(i32, 0), t.column("D").?.effectiveLength());
+    // 明确长度
+    try std.testing.expectEqual(@as(i32, 200), t.column("E").?.effectiveLength());
+    // 只写 RawType="longtext"
+    try std.testing.expectEqual(@as(i32, 0), t.column("F").?.effectiveLength());
 }

@@ -1843,33 +1843,8 @@ pub const Dal = struct {
 
                 // 1) 先挪走该列上的索引（前缀索引会让 MODIFY 报 1089），记录定义以便重建
                 var dropped: std.ArrayListUnmanaged(ExistingIndex) = .empty;
-                defer {
-                    for (dropped.items) |d| {
-                        self.gpa.free(d.name);
-                        for (d.columns) |c| self.gpa.free(c);
-                        self.gpa.free(d.columns);
-                    }
-                    dropped.deinit(self.gpa);
-                }
-                if (try existingIndexSpecs(s, self.gpa, self.opts.provider, t.effectiveTableName())) |specs| {
-                    defer freeIndexSpecs(self.gpa, specs);
-                    for (specs) |e| {
-                        if (e.columns.len == 0) continue;
-                        if (!indexHasColumn(e.columns, col_name)) continue;
-                        var rep = SchemaReport{};
-                        self.dropIndexByName(s, t, e.name, true, &rep) catch |err| {
-                            std.debug.print("[upgrade] 删索引失败：{s}.{s}（{s}）\n", .{ t.name, e.name, @errorName(err) });
-                            continue;
-                        };
-                        const cols_copy = try self.gpa.alloc([]const u8, e.columns.len);
-                        for (e.columns, 0..) |c, i| cols_copy[i] = try self.gpa.dupe(u8, c);
-                        try dropped.append(self.gpa, .{
-                            .name = try self.gpa.dupe(u8, e.name),
-                            .unique = e.unique,
-                            .columns = cols_copy,
-                        });
-                    }
-                }
+                defer self.freeDroppedIndexes(&dropped);
+                try self.dropIndexesForColumn(s, t, col_name, &dropped);
 
                 // 2) 改列；失败也要把索引按原定义补回去
                 var ok = true;
@@ -1887,20 +1862,130 @@ pub const Dal = struct {
                 }
 
                 // 3) 重建索引（按原定义；`createIndexAlloc` 按当前列类型生成整列索引）
-                for (dropped.items) |d| {
-                    const idx = model.IndexMeta{ .name = d.name, .columns = d.columns, .unique = d.unique };
-                    if (try self.opts.provider.createIndexAlloc(self.gpa, t, idx)) |sql| {
-                        defer self.gpa.free(sql);
-                        self.execIndexDdl(s, sql, t.effectiveTableName()) catch |err| {
-                            std.debug.print("[upgrade] 重建索引失败：{s}.{s}（{s}）\n  SQL: {s}\n  错误: {s}\n", .{ t.name, d.name, @errorName(err), sql, s.lastError() });
-                        };
-                    }
-                }
+                self.rebuildIndexesForColumn(s, t, dropped.items);
 
                 try out.append(alloc, try makeUpgrade(alloc, t.name, col_name, db_col.type_text, model_type, max_len, if (ok) .upgraded else .failed, fail_msg));
             }
         }
         return try out.toOwnedSlice(alloc);
+    }
+
+    /// 一次性「放宽」迁移：把模型**不限长**（`DataType="Text"` / `RawType="text"` / `Length="0"`）
+    /// 但库里仍是有限长字符型的列改回不限长（MySQL `longtext`）。
+    ///
+    /// # 为什么需要
+    /// 更早的模型解析只认 `DataType="Text"`，漏识别本仓库常用的
+    /// `DataType="String" RawType="text" Length="0"`，把 `SysMenu.Auth` 建成了 `varchar(50)`；
+    /// 插入 215 字符的权限 JSON 时 MySQL 直接 **1406 Data too long**（2026-12-08 线上）。
+    /// 解析已修（新库不再建窄），但**已经建错的库**必须靠这条迁移改回来 ——
+    /// [`upgradeStringColumns`] 只「缩窄」，不会「放宽」。
+    ///
+    /// 与 `upgradeStringColumns` 同款安全措施：先删该列索引 → 改列 → 按原定义重建；
+    /// SQLite 无长度语义，直接返回空。
+    pub fn widenTextColumns(self: *Dal, s: *Session, alloc: std.mem.Allocator) ![]ColumnUpgrade {
+        var out: std.ArrayListUnmanaged(ColumnUpgrade) = .empty;
+        errdefer {
+            for (out.items) |u| freeColumnUpgrade(alloc, u);
+            out.deinit(alloc);
+        }
+        if (self.opts.provider == .sqlite) return try out.toOwnedSlice(alloc);
+
+        for (self.model.tables) |*t| {
+            if (t.is_view) continue;
+            const conn = self.model.tableConn(t);
+            const on_main = conn == null or std.ascii.eqlIgnoreCase(conn.?, self.connName());
+            if (!on_main) continue;
+
+            const infos = existingColumnInfos(s, self.gpa, self.opts.provider, t.effectiveTableName()) catch continue;
+            defer freeExistingColumns(self.gpa, infos);
+
+            for (t.columns) |col| {
+                if (col.data_type != .string) continue;
+                if (col.effectiveLength() > 0) continue; // 明确长度：不归本函数
+                const col_name = t.effectiveColumnName(@constCast(&col));
+                const db_col = findExistingColumn(infos, col_name) orelse continue;
+                if (isTextualDbType(db_col.type_text)) continue; // 已经是不限长
+
+                const model_type = try self.opts.provider.fieldTypeAlloc(self.gpa, col);
+                defer self.gpa.free(model_type);
+
+                var dropped: std.ArrayListUnmanaged(ExistingIndex) = .empty;
+                defer self.freeDroppedIndexes(&dropped);
+                try self.dropIndexesForColumn(s, t, col_name, &dropped);
+
+                var ok = true;
+                var fail_msg: []const u8 = "";
+                if (try self.opts.provider.alterColumnAlloc(self.gpa, t, col)) |alter_sql| {
+                    defer self.gpa.free(alter_sql);
+                    _ = s.execute(alter_sql, &.{}) catch |err| {
+                        ok = false;
+                        fail_msg = @errorName(err);
+                        std.debug.print("[upgrade] 放宽失败：{s}.{s}\n  SQL: {s}\n  错误: {s}\n", .{ t.name, col_name, alter_sql, s.lastError() });
+                    };
+                } else {
+                    ok = false;
+                    fail_msg = "方言不支持改列";
+                }
+
+                self.rebuildIndexesForColumn(s, t, dropped.items);
+
+                try out.append(alloc, try makeUpgrade(alloc, t.name, col_name, db_col.type_text, model_type, null, if (ok) .upgraded else .failed, fail_msg));
+            }
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
+    /// 改列前把该列上的索引挪走（前缀索引 / text 列整列索引会让 MySQL `MODIFY` 报 1089/1170），
+    /// 记下定义以便改完重建。删除失败只告警、继续（重建时按当前列类型重新生成）。
+    fn dropIndexesForColumn(
+        self: *Dal,
+        s: *Session,
+        t: *const model.TableMeta,
+        col_name: []const u8,
+        dropped: *std.ArrayListUnmanaged(ExistingIndex),
+    ) !void {
+        const specs = (try existingIndexSpecs(s, self.gpa, self.opts.provider, t.effectiveTableName())) orelse return;
+        defer freeIndexSpecs(self.gpa, specs);
+        for (specs) |e| {
+            if (e.columns.len == 0) continue;
+            if (!indexHasColumn(e.columns, col_name)) continue;
+            var rep = SchemaReport{};
+            self.dropIndexByName(s, t, e.name, true, &rep) catch |err| {
+                std.debug.print("[upgrade] 删索引失败：{s}.{s}（{s}）\n", .{ t.name, e.name, @errorName(err) });
+                continue;
+            };
+            const cols_copy = try self.gpa.alloc([]const u8, e.columns.len);
+            for (e.columns, 0..) |c, i| cols_copy[i] = try self.gpa.dupe(u8, c);
+            try dropped.append(self.gpa, .{
+                .name = try self.gpa.dupe(u8, e.name),
+                .unique = e.unique,
+                .columns = cols_copy,
+            });
+        }
+    }
+
+    /// 按原定义重建索引（`createIndexAlloc` 会按**当前**列类型生成整列索引或前缀索引）。
+    fn rebuildIndexesForColumn(self: *Dal, s: *Session, t: *const model.TableMeta, dropped: []const ExistingIndex) void {
+        for (dropped) |d| {
+            const idx = model.IndexMeta{ .name = d.name, .columns = d.columns, .unique = d.unique };
+            if (self.opts.provider.createIndexAlloc(self.gpa, t, idx)) |maybe_sql| {
+                const sql = maybe_sql orelse continue;
+                defer self.gpa.free(sql);
+                self.execIndexDdl(s, sql, t.effectiveTableName()) catch |err| {
+                    std.debug.print("[upgrade] 重建索引失败：{s}.{s}（{s}）\n  SQL: {s}\n  错误: {s}\n", .{ t.name, d.name, @errorName(err), sql, s.lastError() });
+                };
+            } else |_| {}
+        }
+    }
+
+    /// 释放 [`Dal::dropIndexesForColumn`] 收集的索引定义。
+    fn freeDroppedIndexes(self: *Dal, dropped: *std.ArrayListUnmanaged(ExistingIndex)) void {
+        for (dropped.items) |d| {
+            self.gpa.free(d.name);
+            for (d.columns) |c| self.gpa.free(c);
+            self.gpa.free(d.columns);
+        }
+        dropped.deinit(self.gpa);
     }
 
     /// 结构版本表名（固定放在业务库里；不存在时自动创建）。
@@ -3816,6 +3901,25 @@ test "字段升级：SQLite 无长度语义 → 返回空（不报错）" {
     defer s.deinit();
 
     const ups = try dal.upgradeStringColumns(&s, a);
+    defer freeColumnUpgrades(a, ups);
+    try std.testing.expectEqual(@as(usize, 0), ups.len);
+}
+
+test "字段放宽（widenTextColumns）：SQLite 无长度语义 → 返回空（不报错）" {
+    const a = std.testing.allocator;
+    const db_path = try tempDbPath(a, "widen");
+    defer a.free(db_path);
+    defer @import("zzig").File.DeleteQuiet(db_path);
+
+    const m = try EntityModel.parse(a, "<EntityModel><Tables/></EntityModel>");
+    const conn = try std.fmt.allocPrint(a, "Data Source={s};Provider=SQLite", .{db_path});
+    defer a.free(conn);
+    var dal = try Dal.initWithModel(a, conn, m);
+    defer dal.deinit();
+    var s = try dal.openSession();
+    defer s.deinit();
+
+    const ups = try dal.widenTextColumns(&s, a);
     defer freeColumnUpgrades(a, ups);
     try std.testing.expectEqual(@as(usize, 0), ups.len);
 }
