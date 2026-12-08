@@ -1382,7 +1382,7 @@ pub const Dal = struct {
             self.gpa.free(stmts);
         }
         for (stmts) |stmt| {
-            _ = s.execute(stmt, &.{}) catch |e| {
+            self.execIndexDdl(&s, stmt) catch |e| {
                 std.debug.print(
                     "[zcode] 分片建表失败：{s}#{s}\n  SQL: {s}\n  错误: {s}\n",
                     .{ shard_model.conn_name, shard_model.table_name, stmt, s.lastError() },
@@ -1877,7 +1877,7 @@ pub const Dal = struct {
                 }
                 if (execute_ddl) {
                     for (stmts) |stmt| {
-                        _ = s.execute(stmt, &.{}) catch |e| {
+                        self.execIndexDdl(s, stmt) catch |e| {
                             std.debug.print("[sync_schema] 建表失败：{s}\n  SQL: {s}\n  错误: {s}\n", .{ t.name, stmt, s.lastError() });
                             return e;
                         };
@@ -1923,7 +1923,7 @@ pub const Dal = struct {
                 if (try indexExists(s, self.opts.provider, idx_name)) continue;
 
                 if (execute_ddl) {
-                    _ = s.execute(idx_sql, &.{}) catch |e| {
+                    self.execIndexDdl(s, idx_sql) catch |e| {
                         std.debug.print("[sync_schema] 建索引失败：{s}.{s}\n  SQL: {s}\n  错误: {s}\n", .{ t.name, idx_name, idx_sql, s.lastError() });
                         return e;
                     };
@@ -1946,6 +1946,33 @@ pub const Dal = struct {
             }
         }
         return report;
+    }
+
+    /// 执行一条 DDL；**MySQL 1089 降级**：去掉索引 DDL 里的 `(191)` 前缀重试一次。
+    ///
+    /// 成因（与 Rust `Pek.RCode::exec_ddl` 同口径）：模型里 `String` 列**没声明 Length**
+    /// 时按 longtext 生成索引 DDL，带 `(191)` 前缀；但目标库的表是 C# 建的
+    /// （XCode `String` 未声明长度默认短 varchar，如 `varchar(50)`），
+    /// `syncSchema` **不改列类型**，于是前缀比列还长 → `ERROR 1089 Incorrect prefix key`。
+    /// 降级去掉前缀：短列整列建索引能成功；真是 TEXT/BLOB 时原 DDL 本就不会报 1089
+    /// （那种情况去前缀会报 1170，属真错误，照常抛出）。
+    fn execIndexDdl(self: *Dal, s: *Session, sql: []const u8) !void {
+        _ = s.execute(sql, &.{}) catch |e| {
+            if (self.opts.provider != .mysql or !isPrefixKeyTooLong(s.lastError())) return e;
+            // 只对「索引 DDL」做降级：建表语句里也可能出现 `varchar(191)`，那不是前缀，不能动。
+            if (indexOfIgnoreCase(sql, " index ") == null) return e;
+            const fallback = (stripMysqlIndexPrefixAlloc(self.gpa, sql) catch |strip_err| {
+                std.debug.print("[sync_schema] 去掉索引前缀失败（{s}）：{s}\n", .{ sql, @errorName(strip_err) });
+                return e;
+            }) orelse return e;
+            defer self.gpa.free(fallback);
+            std.debug.print(
+                "[sync_schema] 索引前缀超长（MySQL 1089，模型未声明长度而库里是短列），已去掉 ({d}) 重试：{s}\n",
+                .{ dialect.mysql_index_prefix_chars, sql },
+            );
+            _ = try s.execute(fallback, &.{});
+            return;
+        };
     }
 
     /// 删除「库里有、模型里没有」的列（`Migration=Full`）。
@@ -2682,6 +2709,35 @@ fn isIdempotentDdlError(msg: []const u8) bool {
     return false;
 }
 
+/// MySQL 1089：索引前缀长度非法（典型：给 `varchar(50)` 列加 `(191)` 前缀）。
+///
+/// 成因见 [`Dal.execIndexDdl`]：模型未声明 Length 的 `String` 列按 longtext 生成前缀索引，
+/// 而线上表是 C# 建的短 varchar。只认 MySQL 的 1089 / `Incorrect prefix key`，
+/// 不吞其它错误（1064 语法错、1170 无前缀的 TEXT 建索引都必须照常抛出）。
+fn isPrefixKeyTooLong(msg: []const u8) bool {
+    return indexOfIgnoreCase(msg, "1089") != null or indexOfIgnoreCase(msg, "incorrect prefix key") != null;
+}
+
+/// 去掉 MySQL 索引 DDL 里的 `(191)` 前缀（1089 降级重试用；对齐 Rust `strip_mysql_index_prefix`）。
+///
+/// 例：`... ON \`T\` (\`AccessId\`(191))` → `... ON \`T\` (\`AccessId\`)`；多列索引里的每个
+/// `(191)` 都会被去掉。返回 `null` = 语句里没有 `(191)`（调用方据此判断不必重试）。
+fn stripMysqlIndexPrefixAlloc(gpa: std.mem.Allocator, sql: []const u8) !?[]u8 {
+    var pat_buf: [16]u8 = undefined;
+    const pat = std.fmt.bufPrint(&pat_buf, "({d})", .{dialect.mysql_index_prefix_chars}) catch return null;
+    if (std.mem.indexOf(u8, sql, pat) == null) return null;
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var rest = sql;
+    while (std.mem.indexOf(u8, rest, pat)) |i| {
+        try out.appendSlice(gpa, rest[0..i]);
+        rest = rest[i + pat.len ..];
+    }
+    try out.appendSlice(gpa, rest);
+    return try out.toOwnedSlice(gpa);
+}
+
 fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
     if (needle.len == 0 or haystack.len < needle.len) return null;
     var i: usize = 0;
@@ -2715,6 +2771,34 @@ test "isWideningColumn：变长/精度变大算放宽，缩窄与改类型不算
     try std.testing.expect(!isWideningColumn("varchar(50)", "text"));
     try std.testing.expect(!isWideningColumn("int", "bigint"));
     try std.testing.expect(!isWideningColumn("decimal(18,2)", "decimal(18,4)"));
+}
+
+test "MySQL 1089：只认前缀超长，不吞其它错误" {
+    try std.testing.expect(isPrefixKeyTooLong(
+        "MySQL 错误 1089（SQLSTATE HY000）：Incorrect prefix key; the used key part isn't a string, " ++
+            "the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+    ));
+    try std.testing.expect(isPrefixKeyTooLong("ERROR 1089: Incorrect prefix key"));
+    // 其它错误不能被当成前缀问题去重试
+    try std.testing.expect(!isPrefixKeyTooLong("MySQL 错误 1064（SQLSTATE 42000）：You have an error in your SQL syntax"));
+    try std.testing.expect(!isPrefixKeyTooLong("MySQL 错误 1170（SQLSTATE 42000）：BLOB/TEXT column used in key specification without a key length"));
+}
+
+test "stripMysqlIndexPrefixAlloc：去掉 (191) 前缀，无前缀返回 null" {
+    const a = std.testing.allocator;
+    const sql = "CREATE UNIQUE INDEX `ix_DH_Project_AccessId` ON `DH_Project` (`AccessId`(191))";
+    const stripped = (try stripMysqlIndexPrefixAlloc(a, sql)).?;
+    defer a.free(stripped);
+    try std.testing.expectEqualStrings(
+        "CREATE UNIQUE INDEX `ix_DH_Project_AccessId` ON `DH_Project` (`AccessId`)",
+        stripped,
+    );
+    // 多列索引里每个 (191) 都去掉
+    const multi = (try stripMysqlIndexPrefixAlloc(a, "CREATE INDEX `i` ON `T` (`A`(191), `B`(191))")).?;
+    defer a.free(multi);
+    try std.testing.expectEqualStrings("CREATE INDEX `i` ON `T` (`A`, `B`)", multi);
+    // 本来就无前缀 → null（调用方据此不重试）
+    try std.testing.expect((try stripMysqlIndexPrefixAlloc(a, "CREATE INDEX `i` ON `T` (`A`)")) == null);
 }
 
 test "isIdempotentDdlError：已存在/已不存在视为目标状态已达成" {

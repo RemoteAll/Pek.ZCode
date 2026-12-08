@@ -9,6 +9,8 @@
 const std = @import("std");
 const zcode = @import("zcode");
 const build_options = @import("build_options");
+/// Zig 0.17 已移除 `std.Thread.Mutex`，跨平台互斥统一走公共库
+const Mutex = @import("zzig").compat.Mutex;
 
 const model_xml =
     \\<?xml version="1.0" encoding="utf-8"?>
@@ -36,8 +38,15 @@ const Ctx = struct {
     sql_count: usize = 0,
     err_buf: [256]u8 = undefined,
     err_len: usize = 0,
+    /// 多连接（版本探测会开第二条连接）：语句日志与错误缓冲要加锁
+    mutex: Mutex = .{},
+    /// 用例收尾：置位后由「自连一次」唤醒 accept，服务端线程正常退出
+    stopping: bool = false,
 
     fn fail(self: *Ctx, comptime fmt: []const u8, args: anytype) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.err_len > 0) return; // 保留首个错误
         const text = std.fmt.bufPrint(&self.err_buf, fmt, args) catch "假服务端失败";
         self.err_len = text.len;
     }
@@ -48,14 +57,67 @@ const Ctx = struct {
         }
         return false;
     }
+
+    /// 停止接收新连接并自连一次唤醒 `accept`（不能在 accept 阻塞时直接 deinit 监听）。
+    fn stop(self: *Ctx) void {
+        self.mutex.lock();
+        self.stopping = true;
+        self.mutex.unlock();
+        if (std.Io.net.IpAddress.resolve(self.io, "127.0.0.1", self.port)) |addr| {
+            if (std.Io.net.IpAddress.connect(&addr, self.io, .{ .mode = .stream, .protocol = .tcp })) |st| {
+                var tmp = st;
+                tmp.close(self.io);
+            } else |_| {}
+        } else |_| {}
+    }
 };
 
+/// 假服务端主线程：**每条连接一个线程**。
+///
+/// 为什么不能只 `accept` 一次：`Dal.openSessionWith` 会对 SQL Server 探版本，
+/// 探测走**独立临时会话**（第二条连接）；单 accept 时第二条卡在 TDS 握手，整个测试挂死
+/// （2026-11-15 已钉在 `docs/决策记录.md` 第八十一节，2026-12-08 复现并修复本用例）。
 fn serverMain(ctx: *Ctx) void {
-    runServer(ctx) catch |e| {
-        if (ctx.err_len == 0) ctx.fail("假服务端异常：{s}", .{@errorName(e)});
-        return;
+    var threads: [4]std.Thread = undefined;
+    var n: usize = 0;
+    while (true) {
+        var stream = ctx.server.accept(ctx.io) catch {
+            ctx.fail("accept 失败", .{});
+            break;
+        };
+        var stopping = false;
+        ctx.mutex.lock();
+        stopping = ctx.stopping;
+        ctx.mutex.unlock();
+        if (stopping) {
+            stream.close(ctx.io); // 收尾的「唤醒连接」：关掉即退出
+            break;
+        }
+        if (n >= threads.len) {
+            stream.close(ctx.io);
+            ctx.fail("假服务端连接数超过 {d}", .{threads.len});
+            break;
+        }
+        threads[n] = std.Thread.spawn(.{}, connMain, .{ ctx, stream }) catch {
+            stream.close(ctx.io);
+            ctx.fail("起连接线程失败", .{});
+            break;
+        };
+        n += 1;
+    }
+    // 等所有连接处理完再返回：用例在 join 之后才读 `sql_log` / `err_buf`
+    for (threads[0..n]) |t| t.join();
+    ctx.mutex.lock();
+    ctx.ok = ctx.err_len == 0;
+    ctx.mutex.unlock();
+}
+
+fn connMain(ctx: *Ctx, stream_in: std.Io.net.Stream) void {
+    runConnection(ctx, stream_in) catch |e| switch (e) {
+        // 客户端主动关连接（会话 deinit / 探版本会话用完即关）属正常结束
+        error.ConnectionClosed, error.ReadFailed => {},
+        else => ctx.fail("假服务端异常：{s}", .{@errorName(e)}),
     };
-    ctx.ok = true;
 }
 
 fn readExact(stream: std.Io.net.Stream, io: std.Io, dst: []u8) !void {
@@ -231,8 +293,8 @@ fn readRpcStmt(dst: []u8, payload: []const u8) !usize {
     return utf16ToBuf(dst, payload[pos..][0..chunk_len]);
 }
 
-fn runServer(ctx: *Ctx) !void {
-    var stream = try ctx.server.accept(ctx.io);
+fn runConnection(ctx: *Ctx, stream_in: std.Io.net.Stream) !void {
+    var stream = stream_in;
     defer stream.close(ctx.io);
     const io = ctx.io;
 
@@ -297,12 +359,14 @@ fn runServer(ctx: *Ctx) !void {
             ctx.fail("未预期的包类型 0x{X:0>2}", .{msg.type});
             return error.Protocol;
         }
+        ctx.mutex.lock();
         if (ctx.sql_count < ctx.sql_log.len) {
             const i = ctx.sql_count;
             @memcpy(ctx.sql_log[i][0..sql_len], sql_buf[0..sql_len]);
             ctx.sql_len[i] = sql_len;
             ctx.sql_count += 1;
         }
+        ctx.mutex.unlock();
 
         var o = Out{ .a = std.heap.page_allocator };
         defer o.deinit();
@@ -381,15 +445,10 @@ test "SQL Server：syncSchema 走真实 TDS 帧建表（假服务端）" {
     const th = try std.Thread.spawn(.{}, serverMain, .{&ctx});
     var joined = false;
     // 兜底：**不能在 accept 阻塞时直接 deinit 监听** —— std 会走 `.CANCELLED => unreachable`
-    // 直接 panic（dbservice 那轮踩过的同一个坑）。这里先自连一次唤醒 accept，再 join。
+    // 直接 panic（dbservice 那轮踩过的同一个坑）。这里先置停止位并自连一次唤醒 accept，再 join。
     defer {
         if (!joined) {
-            if (std.Io.net.IpAddress.resolve(sio, "127.0.0.1", ctx.port)) |addr| {
-                if (std.Io.net.IpAddress.connect(&addr, sio, .{ .mode = .stream, .protocol = .tcp })) |st| {
-                    var tmp = st;
-                    tmp.close(sio);
-                } else |_| {}
-            } else |_| {}
+            ctx.stop();
             th.join();
         }
         ctx.server.deinit(sio);
@@ -433,8 +492,9 @@ test "SQL Server：syncSchema 走真实 TDS 帧建表（假服务端）" {
     // 假服务端把 RPC 的 @stmt 也记进了 `sql_log`（见 `readRpcStmt` 的调用处）。
     try std.testing.expect(ctx.hasSql("SELECT TOP 1 1 FROM information_schema.tables"));
 
-    // 先关会话（关 socket）再 join，否则假服务端会一直阻塞在读下一帧
+    // 先关会话（关 socket）再停止服务端、join，否则假服务端会一直阻塞在读下一帧
     s.deinit();
+    ctx.stop();
     joined = true;
     th.join();
     if (!ctx.ok) {
