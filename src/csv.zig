@@ -98,6 +98,32 @@ pub fn appendText(buf: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, t: []c
     try buf.append(a, '"');
 }
 
+/// 追加一个对外导出的文本字段（**防 CSV 公式注入**）：
+/// 以 `=` `+` `-` `@` / 制表 / 回车开头时前置 `'` 当文本；含逗号/引号/换行或做了防护时用双引号包裹。
+pub fn appendTextSafe(buf: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, t: []const u8) !void {
+    const guard = t.len > 0 and (t[0] == '=' or t[0] == '+' or t[0] == '-' or t[0] == '@' or t[0] == '\t' or t[0] == '\r');
+    const need_quote = guard or std.mem.indexOfAny(u8, t, ",\"\r\n") != null;
+    if (!need_quote) {
+        try buf.appendSlice(a, t);
+        return;
+    }
+    try buf.append(a, '"');
+    if (guard) try buf.append(a, '\'');
+    for (t) |ch| {
+        if (ch == '"') try buf.append(a, '"');
+        try buf.append(a, ch);
+    }
+    try buf.append(a, '"');
+}
+
+/// 返回新分配的安全 CSV 字段（等价于 `appendTextSafe` 后 `toOwnedSlice`）。
+pub fn fieldAlloc(a: std.mem.Allocator, t: []const u8) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(a);
+    try appendTextSafe(&buf, a, t);
+    return buf.toOwnedSlice(a);
+}
+
 /// 追加一个列值（布尔写 1/0，日期时间按 `ToString` 口径，二进制只写长度与前 8 字节）。
 pub fn appendValue(buf: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: Value) !void {
     switch (v) {
@@ -167,4 +193,27 @@ test "CSV：写出时按需加引号" {
     try appendValue(&buf, a, .{ .boolean = true });
 
     try std.testing.expectEqualStrings("普通,\"有,逗号\",\"有\"\"引号\",42,1", buf.items);
+}
+
+test "CSV：对外导出文本防公式注入（= + - @ 前置单引号）" {
+    const a = std.testing.allocator;
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(a);
+
+    try appendTextSafe(&buf, a, "=SUM(A1)");
+    try buf.append(a, ',');
+    try appendTextSafe(&buf, a, "普通");
+    try buf.append(a, ',');
+    try appendTextSafe(&buf, a, "-2+3");
+    try buf.append(a, ',');
+    try appendTextSafe(&buf, a, "@cmd");
+    try buf.append(a, ',');
+    try appendTextSafe(&buf, a, "有,逗号");
+    try buf.append(a, ',');
+    try appendTextSafe(&buf, a, "有\"引号");
+    try std.testing.expectEqualStrings("\"'=SUM(A1)\",普通,\"'-2+3\",\"'@cmd\",\"有,逗号\",\"有\"\"引号\"", buf.items);
+
+    const field = try fieldAlloc(a, "=HYPERLINK(\"http://evil\")");
+    defer a.free(field);
+    try std.testing.expectEqualStrings("\"'=HYPERLINK(\"\"http://evil\"\")\"", field);
 }
