@@ -1358,6 +1358,14 @@ pub const Dal = struct {
         return s;
     }
 
+    /// 索引名在该方言里是否是 schema 级全局命名（同 schema 下不能重名）。
+    fn kindNeedsGlobalIndexNames(self: *const Dal) bool {
+        return switch (self.opts.provider) {
+            .sqlite, .postgresql, .kingbase, .highgo, .vastbase, .duckdb => true,
+            else => false,
+        };
+    }
+
     /// 分片表自动建表：表不存在时按基础表结构建表（含索引）。
     /// 返回 1 = 已新建，0 = 已存在。
     pub fn ensureShardTable(self: *Dal, base_table: []const u8, shard_model: shards.ShardModel) !usize {
@@ -1376,6 +1384,31 @@ pub const Dal = struct {
         var meta = base.*;
         const owned_name = shard_model.table_name;
         meta.table_name = owned_name;
+
+        // 显式命名的索引（`<Index Name="...">`）不会随表名变化：在 SQLite / PostgreSQL 系里
+        // 索引名是 schema 级全局的，第二个分片建同名索引会报「already exists」（基础表已占用名称）。
+        // 对这类方言给显式索引名追加分片表名后缀；MySQL / SQL Server 索引名是表级作用域，无需处理。
+        var renamed_indexes: std.ArrayList(model.IndexMeta) = .empty;
+        defer renamed_indexes.deinit(self.gpa);
+        var owned_index_names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned_index_names.items) |n| self.gpa.free(n);
+            owned_index_names.deinit(self.gpa);
+        }
+        if (base.indexes.len > 0 and self.kindNeedsGlobalIndexNames()) {
+            try renamed_indexes.ensureTotalCapacity(self.gpa, base.indexes.len);
+            for (base.indexes) |idx| {
+                var ni = idx;
+                if (idx.name) |n| {
+                    const suffixed = try std.fmt.allocPrint(self.gpa, "{s}_{s}", .{ n, owned_name });
+                    try owned_index_names.append(self.gpa, suffixed);
+                    ni.name = suffixed;
+                }
+                renamed_indexes.appendAssumeCapacity(ni);
+            }
+            meta.indexes = renamed_indexes.items;
+        }
+
         const stmts = try self.opts.provider.createTableAlloc(self.gpa, &meta);
         defer {
             for (stmts) |stmt| self.gpa.free(stmt);
