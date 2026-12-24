@@ -263,6 +263,89 @@ pub fn sqlQuoteAlloc(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// SQLite 库文件头魔数（16 字节，末尾是 NUL）。
+const sqlite_magic = "SQLite format 3\x00";
+
+/// 备份校验结论（[`verifyFile`] 产出）。
+pub const VerifyReport = struct {
+    /// `PRAGMA integrity_check` 的结论（正常为 `ok`；异常时是首条错误描述）
+    integrity: []const u8 = "",
+    /// 用户表数量（不含 `sqlite_` 内部表）
+    tables: usize = 0,
+
+    /// 完整性结论是否通过。
+    pub fn ok(self: VerifyReport) bool {
+        return std.ascii.eqlIgnoreCase(self.integrity, "ok");
+    }
+
+    /// 可读文案：通过 = 「完整性校验通过（N 张表）」；失败 = 附 `integrity_check` 原文。
+    pub fn describeAlloc(self: VerifyReport, gpa: std.mem.Allocator) ![]u8 {
+        if (self.ok()) return std.fmt.allocPrint(gpa, "完整性校验通过（{d} 张表）", .{self.tables});
+        return std.fmt.allocPrint(gpa, "完整性校验失败：{s}", .{self.integrity});
+    }
+};
+
+/// 校验一个 SQLite 备份文件是否**可当库使用**：先看 16 字节文件头，再跑 `PRAGMA integrity_check`。
+///
+/// 为什么不能连上就跑 `PRAGMA`：SQLite 打开**不存在**的文件会新建空库，空库的
+/// `integrity_check` 也返回 `ok` —— 那样「校验通过」是假的。所以先开文件读文件头：
+/// 不存在 → `error.FileNotFound`；不是库的垃圾文件 → `error.NotSqliteFile`。
+/// 仅 SQLite 支持（`kind` 非 SQLite 返回 `error.Unsupported`）。
+/// 返回的 `VerifyReport.integrity` 由 `gpa` 分配（调用方释放 / arena 下免管）。
+pub fn verifyFile(gpa: std.mem.Allocator, kind: DatabaseKind, path: []const u8) !VerifyReport {
+    if (kind != .sqlite) {
+        std.debug.print("[zcode] 备份校验：只支持 SQLite（当前 {s}）\n", .{@tagName(kind)});
+        return error.Unsupported;
+    }
+    try checkSqliteHeader(path);
+
+    // 空模型建 Dal（同 connspec.ping）：只借连接跑 PRAGMA，不涉及任何表 / 迁移
+    const m = try model.EntityModel.parse(gpa, "<EntityModel><Tables/></EntityModel>");
+    const conn = try std.fmt.allocPrint(gpa, "Data Source={s};Provider=SQLite", .{path});
+    defer gpa.free(conn);
+    var d = try @import("dal.zig").Dal.initWithModel(gpa, conn, m);
+    defer d.deinit();
+    var s = try d.openSession();
+    defer s.deinit();
+
+    var report = VerifyReport{};
+    report.integrity = blk: {
+        const v = s.queryScalar("PRAGMA integrity_check", &.{}) catch |e| {
+            std.debug.print("[zcode] 备份校验：`PRAGMA integrity_check` 执行失败（{s}）：{s}（{s}）\n", .{ path, @errorName(e), s.lastError() });
+            return e;
+        };
+        if (v) |value| {
+            if (value.asText()) |text| break :blk try gpa.dupe(u8, text);
+        }
+        break :blk try gpa.dupe(u8, "(未取到结论)");
+    };
+    // 表数只是展示信息，取不到不影响结论
+    const counted = s.queryScalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", &.{}) catch null;
+    if (counted) |v| {
+        if (v.asI64()) |n| report.tables = if (n > 0) @intCast(n) else 0;
+    }
+    return report;
+}
+
+/// 读前 16 字节确认是 SQLite 库文件（同时充当「文件存在且可读」的检查）。
+fn checkSqliteHeader(path: []const u8) !void {
+    const dir = @import("zzig").compat.fs.cwd();
+    var f = dir.openFile(path, .{}) catch |e| {
+        std.debug.print("[zcode] 备份校验：打不开备份文件（{s}）：{s}\n", .{ path, @errorName(e) });
+        return e;
+    };
+    defer f.close();
+    var buf: [sqlite_magic.len]u8 = undefined;
+    const n = f.readAll(&buf) catch |e| {
+        std.debug.print("[zcode] 备份校验：读取备份文件头失败（{s}）：{s}\n", .{ path, @errorName(e) });
+        return e;
+    };
+    if (n < sqlite_magic.len or !std.mem.eql(u8, buf[0..], sqlite_magic)) {
+        std.debug.print("[zcode] 备份校验：不是 SQLite 库文件（{s}，只读到 {d} 字节头）\n", .{ path, n });
+        return error.NotSqliteFile;
+    }
+}
+
 // ───────────────────────────── 测试 ─────────────────────────────
 
 test "SQL 字面量转义：单引号双写" {
@@ -374,4 +457,51 @@ test "非 SQLite 不支持原生快照（显式报错）" {
     defer s.deinit();
 
     try std.testing.expectError(error.Unsupported, vacuumInto(&s, .mysql, "x.db"));
+
+    // 备份校验同样只支持 SQLite
+    try std.testing.expectError(error.Unsupported, verifyFile(a, .mysql, "x.db"));
+}
+
+test "备份校验：完好快照通过，垃圾文件与缺失文件都不放过" {
+    const a = std.testing.allocator;
+    const xml =
+        \\<EntityModel><Tables><Table Name="Vk" TableName="Vk_Item"><Columns>
+        \\  <Column Name="Id" DataType="Int32" Identity="True" PrimaryKey="True" />
+        \\  <Column Name="Name" DataType="String" Length="50" />
+        \\</Columns></Table></Tables></EntityModel>
+    ;
+    const m = try model.EntityModel.parse(a, xml);
+    var dal = try @import("dal.zig").Dal.initWithModel(a, "Data Source=:memory:;Provider=SQLite", m);
+    defer dal.deinit();
+    var s = try dal.openSession();
+    defer s.deinit();
+    _ = try dal.syncSchema(&s);
+    const t = try dal.table("Vk");
+    _ = try t.insert(&s, &.{.{ .name = "Name", .value = .{ .text = "x" } }});
+
+    const snap = try @import("zzig").File.UniqueTempName(a, "bkver", ".db");
+    defer a.free(snap);
+    defer @import("zzig").File.DeleteQuiet(snap);
+    _ = try vacuumInto(&s, .sqlite, snap);
+
+    // 完好快照：结论 ok，且能数出用户表
+    const good = try verifyFile(a, .sqlite, snap);
+    defer a.free(good.integrity);
+    try std.testing.expect(good.ok());
+    try std.testing.expectEqual(@as(usize, 1), good.tables);
+    const text = try good.describeAlloc(a);
+    defer a.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "完整性校验通过") != null);
+
+    // 垃圾文件：文件头不对 → NotSqliteFile（不能让 SQLite 当空库「通过」）
+    const junk = try @import("zzig").File.UniqueTempName(a, "bkjunk", ".db");
+    defer a.free(junk);
+    defer @import("zzig").File.DeleteQuiet(junk);
+    try @import("zzig").File.WriteAll(junk, "this is not a sqlite database file");
+    try std.testing.expectError(error.NotSqliteFile, verifyFile(a, .sqlite, junk));
+
+    // 缺失文件：必须报 FileNotFound（不能被「打开即新建空库」骗成 ok）
+    const absent = try std.fmt.allocPrint(a, "{s}.absent", .{junk});
+    defer a.free(absent);
+    try std.testing.expectError(error.FileNotFound, verifyFile(a, .sqlite, absent));
 }
