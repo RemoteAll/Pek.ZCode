@@ -346,6 +346,208 @@ fn checkSqliteHeader(path: []const u8) !void {
     }
 }
 
+/// 还原结论（[`restoreFromSnapshot`] 产出）。
+pub const RestoreReport = struct {
+    /// 实际「清空 + 回填」的表数
+    tables: usize = 0,
+    /// 回填的总行数（按快照里各表的行数累计）
+    rows: u64 = 0,
+    /// 被跳过的表名（只在一侧，或两侧列集合不一致）；由调用方 allocator 分配
+    skipped: []const []const u8 = &.{},
+
+    /// 可读文案（`gpa` 分配，调用方释放 / arena 下免管）。
+    pub fn describeAlloc(self: RestoreReport, gpa: std.mem.Allocator) ![]u8 {
+        if (self.skipped.len == 0) return std.fmt.allocPrint(gpa, "已还原 {d} 张表 / {d} 行", .{ self.tables, self.rows });
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        const head = try std.fmt.allocPrint(gpa, "已还原 {d} 张表 / {d} 行；跳过 {d} 张表（只在一侧或列不一致，未动）：", .{ self.tables, self.rows, self.skipped.len });
+        defer gpa.free(head);
+        try out.appendSlice(gpa, head);
+        for (self.skipped, 0..) |name, i| {
+            if (i > 0) try out.appendSlice(gpa, "、");
+            try out.appendSlice(gpa, name);
+        }
+        return out.toOwnedSlice(gpa);
+    }
+};
+
+/// 把一个 SQLite 原生快照的内容**就地回写到当前连接**（表级「清空 + 回填」，全程一个事务）。
+///
+/// 为什么不是「停服替换库文件」：进程里所有连接都握着文件句柄（Windows 上换不掉），
+/// 也不能在并发请求中重建 `Dal`。这里用 `ATTACH` 把快照挂成 `bk`，再逐表
+/// `DELETE FROM main.t` + `INSERT INTO main.t SELECT * FROM bk.t`，单事务完成、失败整体回滚
+/// （`Session.Scoped` 未提交即回滚；`ATTACH` 必须在事务外，故先挂后开事务）。
+///
+/// 规则：
+/// - 快照先过 [`verifyFile`]（文件头 + `integrity_check`），坏文件直接 `error.BackupCorrupt`；
+/// - 只处理**两侧都存在且列集合一致**的表；其余（只在快照里 / 只在当前库 / 列不一致）
+///   一律跳过并记入 `skipped`（不擅自 `DROP` / `CREATE` —— 那会把「还原」变成结构迁移）；
+/// - 当前库独有的表**保留**（不删），同样在 `skipped` 里提示；
+/// - 跳过 `sqlite_%` 内部表；要求调用方不在事务中（`error.InTransaction`）；
+/// - 仅 SQLite（其它 `error.Unsupported`）。
+pub fn restoreFromSnapshot(gpa: std.mem.Allocator, s: *Session, kind: DatabaseKind, path: []const u8) !RestoreReport {
+    if (kind != .sqlite) {
+        std.debug.print("[zcode] 备份还原：只支持 SQLite（当前 {s}）\n", .{@tagName(kind)});
+        return error.Unsupported;
+    }
+    if (s.inTransaction()) return error.InTransaction;
+
+    const verified = try verifyFile(gpa, kind, path);
+    defer gpa.free(verified.integrity);
+    if (!verified.ok()) {
+        std.debug.print("[zcode] 备份还原：快照完整性校验未通过（{s}）：{s}\n", .{ path, verified.integrity });
+        return error.BackupCorrupt;
+    }
+
+    // ATTACH 必须在事务外
+    const quoted_path = try sqlQuoteAlloc(gpa, path);
+    defer gpa.free(quoted_path);
+    const attach_sql = try std.fmt.allocPrint(gpa, "ATTACH DATABASE '{s}' AS bk", .{quoted_path});
+    defer gpa.free(attach_sql);
+    _ = try s.execute(attach_sql, &.{});
+    defer _ = s.execute("DETACH DATABASE bk", &.{}) catch {};
+
+    const live_tables = try listUserTables(gpa, s, "main");
+    defer freeNames(gpa, live_tables);
+    const snap_tables = try listUserTables(gpa, s, "bk");
+    defer freeNames(gpa, snap_tables);
+
+    var report = RestoreReport{};
+    var skipped: std.ArrayList([]const u8) = .empty;
+    defer skipped.deinit(gpa);
+
+    var sc = try Session.Scoped.begin(s);
+    defer sc.deinit(); // 未提交即整体回滚
+
+    for (snap_tables) |name| {
+        if (!containsName(live_tables, name)) {
+            try skipped.append(gpa, try gpa.dupe(u8, name));
+            continue;
+        }
+        const live_cols = try tableColumns(gpa, s, "main", name);
+        defer freeNames(gpa, live_cols);
+        const snap_cols = try tableColumns(gpa, s, "bk", name);
+        defer freeNames(gpa, snap_cols);
+        if (live_cols.len == 0 or !sameColumns(live_cols, snap_cols)) {
+            try skipped.append(gpa, try gpa.dupe(u8, name));
+            continue;
+        }
+
+        const qname = try quoteIdentAlloc(gpa, name);
+        defer gpa.free(qname);
+
+        // 快照行数（先数，用于汇报；也顺带确认快照表可读）
+        const count_sql = try std.fmt.allocPrint(gpa, "SELECT COUNT(*) FROM bk.{s}", .{qname});
+        defer gpa.free(count_sql);
+        const snap_rows: u64 = blk: {
+            if (try s.queryScalar(count_sql, &.{})) |v| {
+                if (v.asI64()) |n| break :blk if (n > 0) @intCast(n) else 0;
+            }
+            break :blk 0;
+        };
+
+        const del_sql = try std.fmt.allocPrint(gpa, "DELETE FROM main.{s}", .{qname});
+        defer gpa.free(del_sql);
+        _ = try s.execute(del_sql, &.{});
+
+        // 列清单（两侧同名，取当前库的列顺序）
+        var cols_buf: std.ArrayList(u8) = .empty;
+        defer cols_buf.deinit(gpa);
+        for (live_cols, 0..) |col, i| {
+            if (i > 0) try cols_buf.appendSlice(gpa, ", ");
+            const qcol = try quoteIdentAlloc(gpa, col);
+            defer gpa.free(qcol);
+            try cols_buf.appendSlice(gpa, qcol);
+        }
+        const ins_sql = try std.fmt.allocPrint(gpa, "INSERT INTO main.{s} ({s}) SELECT {s} FROM bk.{s}", .{ qname, cols_buf.items, cols_buf.items, qname });
+        defer gpa.free(ins_sql);
+        _ = try s.execute(ins_sql, &.{});
+
+        report.tables += 1;
+        report.rows += snap_rows;
+    }
+
+    // 当前库独有的表：保留不动，只在 skipped 里提示
+    for (live_tables) |name| {
+        if (!containsName(snap_tables, name)) try skipped.append(gpa, try gpa.dupe(u8, name));
+    }
+
+    try sc.commit();
+    report.skipped = try skipped.toOwnedSlice(gpa);
+    return report;
+}
+
+/// SQL 标识符加双引号（内部 `"` 双写）。
+fn quoteIdentAlloc(gpa: std.mem.Allocator, name: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.append(gpa, '"');
+    for (name) |ch| {
+        if (ch == '"') try out.append(gpa, '"');
+        try out.append(gpa, ch);
+    }
+    try out.append(gpa, '"');
+    return out.toOwnedSlice(gpa);
+}
+
+/// 某个 schema 下的用户表名（跳过 `sqlite_%` 内部表，按名排序）。
+fn listUserTables(gpa: std.mem.Allocator, s: *Session, schema: []const u8) ![][]const u8 {
+    const sql = try std.fmt.allocPrint(gpa, "SELECT name FROM {s}.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name", .{schema});
+    defer gpa.free(sql);
+    const rows = try s.queryRows(sql, &.{});
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |n| gpa.free(n);
+        out.deinit(gpa);
+    }
+    for (rows) |row| {
+        const name = if (row.at(0)) |v| v.asText() orelse "" else "";
+        if (name.len == 0) continue;
+        try out.append(gpa, try gpa.dupe(u8, name));
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// 表/视图的列名（按定义顺序）。
+fn tableColumns(gpa: std.mem.Allocator, s: *Session, schema: []const u8, table: []const u8) ![][]const u8 {
+    const qtable = try quoteIdentAlloc(gpa, table);
+    defer gpa.free(qtable);
+    const sql = try std.fmt.allocPrint(gpa, "PRAGMA {s}.table_info({s})", .{ schema, qtable });
+    defer gpa.free(sql);
+    const rows = try s.queryRows(sql, &.{});
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |n| gpa.free(n);
+        out.deinit(gpa);
+    }
+    for (rows) |row| {
+        const col = if (row.get("name")) |v| v.asText() orelse "" else "";
+        if (col.len == 0) continue;
+        try out.append(gpa, try gpa.dupe(u8, col));
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn freeNames(gpa: std.mem.Allocator, names: []const []const u8) void {
+    for (names) |n| gpa.free(n);
+    gpa.free(names);
+}
+
+fn containsName(names: []const []const u8, target: []const u8) bool {
+    for (names) |n| {
+        if (std.ascii.eqlIgnoreCase(n, target)) return true;
+    }
+    return false;
+}
+
+fn sameColumns(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.ascii.eqlIgnoreCase(x, y)) return false;
+    }
+    return true;
+}
+
 // ───────────────────────────── 测试 ─────────────────────────────
 
 test "SQL 字面量转义：单引号双写" {
@@ -504,4 +706,63 @@ test "备份校验：完好快照通过，垃圾文件与缺失文件都不放�
     const absent = try std.fmt.allocPrint(a, "{s}.absent", .{junk});
     defer a.free(absent);
     try std.testing.expectError(error.FileNotFound, verifyFile(a, .sqlite, absent));
+}
+
+test "备份还原：快照内容回写当前库（跳过快照独有/当前库独有/列不一致的表）" {
+    const a = std.testing.allocator;
+    const sqlite = @import("zzig").sqlite;
+
+    var lib = try sqlite.Lib.load(a);
+    defer lib.deinit();
+    const db = try sqlite.Db.open(&lib, ":memory:");
+    var s = session_mod.Session.init(a, .sqlite, db);
+    defer s.deinit();
+
+    _ = try s.execute("CREATE TABLE Main_T (Id INTEGER PRIMARY KEY, Name TEXT)", &.{});
+    _ = try s.execute("INSERT INTO Main_T (Id, Name) VALUES (1, 'kept'), (2, 'kept2')", &.{});
+    _ = try s.execute("CREATE TABLE Only_Snap (X TEXT)", &.{});
+    _ = try s.execute("INSERT INTO Only_Snap (X) VALUES ('s')", &.{});
+    _ = try s.execute("CREATE TABLE Diff_Cols (A TEXT)", &.{});
+    _ = try s.execute("INSERT INTO Diff_Cols (A) VALUES ('x')", &.{});
+
+    const snap = try @import("zzig").File.UniqueTempName(a, "bkrest", ".db");
+    defer a.free(snap);
+    defer @import("zzig").File.DeleteQuiet(snap);
+    _ = try vacuumInto(&s, .sqlite, snap);
+
+    // 快照之后：改数据 + 加行 + 删一张快照有的表 + 改一张表的列 + 加一张快照没有的表
+    _ = try s.execute("UPDATE Main_T SET Name = 'changed' WHERE Id = 1", &.{});
+    _ = try s.execute("INSERT INTO Main_T (Id, Name) VALUES (3, 'added')", &.{});
+    _ = try s.execute("DROP TABLE Only_Snap", &.{});
+    _ = try s.execute("ALTER TABLE Diff_Cols ADD COLUMN B TEXT", &.{});
+    _ = try s.execute("CREATE TABLE Only_Live (Y TEXT)", &.{});
+
+    const report = try restoreFromSnapshot(a, &s, .sqlite, snap);
+    defer {
+        for (report.skipped) |n| a.free(n);
+        a.free(report.skipped);
+    }
+    // 只有 Main_T 两侧列一致 → 回填 2 行
+    try std.testing.expectEqual(@as(usize, 1), report.tables);
+    try std.testing.expectEqual(@as(u64, 2), report.rows);
+    // 跳过：Only_Snap（快照独有）+ Diff_Cols（列不一致）+ Only_Live（当前库独有）
+    try std.testing.expectEqual(@as(usize, 3), report.skipped.len);
+
+    // 数据回到快照那一刻：'changed'/'added' 都不在
+    const rows = try s.queryRows("SELECT Id, Name FROM Main_T ORDER BY Id", &.{});
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("kept", rows[0].get("Name").?.asText().?);
+    try std.testing.expectEqualStrings("kept2", rows[1].get("Name").?.asText().?);
+
+    // 坏快照 / 非 SQLite / 事务中调用 都明确拒绝
+    const junk2 = try @import("zzig").File.UniqueTempName(a, "bkjunk2", ".db");
+    defer a.free(junk2);
+    defer @import("zzig").File.DeleteQuiet(junk2);
+    try @import("zzig").File.WriteAll(junk2, "this is not a sqlite database file");
+    try std.testing.expectError(error.NotSqliteFile, restoreFromSnapshot(a, &s, .sqlite, junk2));
+    try std.testing.expectError(error.Unsupported, restoreFromSnapshot(a, &s, .mysql, snap));
+
+    _ = try s.beginTransaction(.default);
+    try std.testing.expectError(error.InTransaction, restoreFromSnapshot(a, &s, .sqlite, snap));
+    _ = try s.rollback(true);
 }
