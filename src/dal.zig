@@ -1005,8 +1005,13 @@ pub const Dal = struct {
                 return Session.initWithDriver(self.gpa, .clickhouse, .{ .clickhouse = conn });
             },
             .surreal => {
-                // SurrealDB：HTTP `/sql`，名字空间 / 库走请求头；`Server` 也可直接给 `http(s)://host:port`
+                // SurrealDB：默认 WebSocket `/rpc`（实测比 HTTP `/sql` 快 15.8×，见 zzig net/websocket.zig）；
+                // 连接串写 `Transport=http` 强制只走 HTTP `/sql`；`Server` 也可直接给 `http(s)://host:port`
                 const use_url = std.ascii.startsWithIgnoreCase(opts.server, "http");
+                var transport: surreal.Transport = .ws;
+                for (opts.extra) |kv| {
+                    if (std.ascii.eqlIgnoreCase(kv.key, "transport") and std.ascii.eqlIgnoreCase(kv.value, "http")) transport = .http;
+                }
                 const conn = try surreal.Conn.open(self.gpa, .{
                     .base_url = if (use_url) opts.server else "",
                     .host = if (use_url) "127.0.0.1" else opts.server,
@@ -1018,6 +1023,7 @@ pub const Dal = struct {
                     .namespace = if (opts.bucket.len > 0) opts.bucket else opts.database,
                     .database = if (opts.database.len > 0) opts.database else "test",
                     .timeout_ms = opts.timeout_ms,
+                    .transport = transport,
                 });
                 return Session.initWithDriver(self.gpa, .surreal, .{ .surreal = conn });
             },
@@ -3404,7 +3410,7 @@ fn surrealDefineClause(define: []const u8, key: []const u8) ?[]const u8 {
     const rest = define[pos + key.len ..];
     var end = rest.len;
     const kws = [_][]const u8{
-        " DEFAULT ", " VALUE ",    " ASSERT ",  " PERMISSIONS ", " READONLY",
+        " DEFAULT ",  " VALUE ",   " ASSERT ",  " PERMISSIONS ", " READONLY",
         " REFERENCE", " FLEXIBLE", " COMMENT ", " UNIQUE",       " HNSW ",
         " FULLTEXT ", " SEARCH ",  " FIELDS ",
     };

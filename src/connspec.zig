@@ -52,7 +52,7 @@ pub const providers = [_]ProviderInfo{
     .{ .label = "SQL Server", .provider = "SqlServer", .default_port = 1433, .server_based = true },
     .{ .label = "Oracle", .provider = "Oracle", .default_port = 1521, .server_based = true },
     .{ .label = "DB2", .provider = "DB2", .default_port = 50000, .server_based = true },
-    .{ .label = "SurrealDB（HTTP /sql）", .provider = "SurrealDB", .default_port = 8000, .server_based = true },
+    .{ .label = "SurrealDB（WebSocket /rpc）", .provider = "SurrealDB", .default_port = 8000, .server_based = true },
 };
 
 /// 按 `Provider=` 文本查信息（大小写不敏感）；未知类型返回一个「按服务器型」的兜底项。
