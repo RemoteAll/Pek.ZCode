@@ -220,6 +220,24 @@ pub const TableRef = struct {
         defer sql.deinit(self.gpa);
 
         if (self.table.identity()) |idcol| {
+            // SurrealDB：没有「自增回写」通道（`lastInsertId()` 恒 0），但 `INSERT` 会**直接返回新建的记录**，
+            // 自增列（`DEFAULT sequence::nextval(…)`）就在返回行里 —— 按列名读回。
+            if (self.kind == .surreal) {
+                const rows = s.queryRows(sql.text, sql.params) catch |e| {
+                    std.debug.print(
+                        "[zcode] 插入回写自增 ID 失败：表 {s}\n  SQL: {s}\n  错误: {s}；{s}\n",
+                        .{ self.table_name, sql.text, @errorName(e), s.lastError() },
+                    );
+                    return e;
+                };
+                var id: i64 = 0;
+                if (rows.len > 0) {
+                    if (rows[0].get(self.table.effectiveColumnName(idcol))) |v| id = v.asI64() orelse 0;
+                }
+                self.notifyWriteKey(if (id > 0) id else null);
+                return id;
+            }
+
             // PG 系：`RETURNING <自增列>` 在**同一次往返**里拿回 ID。
             // 驱动自身没有「自增值回写」（`lastInsertId` 恒 0），不用 RETURNING 就只能再发
             // 一条 `SELECT currval()` / `SELECT ...`，那是白白多一个来回。

@@ -52,6 +52,7 @@ pub const providers = [_]ProviderInfo{
     .{ .label = "SQL Server", .provider = "SqlServer", .default_port = 1433, .server_based = true },
     .{ .label = "Oracle", .provider = "Oracle", .default_port = 1521, .server_based = true },
     .{ .label = "DB2", .provider = "DB2", .default_port = 50000, .server_based = true },
+    .{ .label = "SurrealDB（HTTP /sql）", .provider = "SurrealDB", .default_port = 8000, .server_based = true },
 };
 
 /// 按 `Provider=` 文本查信息（大小写不敏感）；未知类型返回一个「按服务器型」的兜底项。
@@ -122,6 +123,20 @@ pub fn ping(alloc: std.mem.Allocator, conn_str: []const u8) ![]const u8 {
 
     var session = try d.openSession();
     defer session.deinit();
+
+    // SurrealDB 是 SurrealQL（没有 `select 1` / `select version()`）：
+    // 探活用 `RETURN true`，版本走 HTTP `GET /version`。
+    if (d.opts.provider == .surreal) {
+        _ = try session.queryScalar("RETURN true", &.{});
+        const conn = switch (session.driver) {
+            .surreal => |*c| c,
+            else => unreachable,
+        };
+        const raw = try conn.serverVersionAlloc(alloc);
+        if (raw.len > 0) return raw;
+        alloc.free(raw);
+        return alloc.dupe(u8, "(已连通，未取到版本号)");
+    }
 
     _ = try session.queryScalar("select 1", &.{});
     const version_sql = switch (d.opts.provider) {

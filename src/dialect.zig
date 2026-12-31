@@ -42,6 +42,8 @@ pub const DatabaseKind = enum {
     mongodb,
     /// NovaDb（复用 MySQL 协议）
     nova,
+    /// SurrealDB（原生 SurrealQL，HTTP `/sql`，默认端口 8000）
+    surreal,
 
     /// 连接串 `Provider=` 解析（忽略大小写，兼容 XCode 的常见写法）。
     pub fn fromProvider(provider: []const u8) ?DatabaseKind {
@@ -67,6 +69,7 @@ pub const DatabaseKind = enum {
         if (eq(t, "sqlce") or eq(t, "sqlce35") or eq(t, "sqlserverce")) return .sqlce;
         if (eq(t, "mongodb") or eq(t, "mongo")) return .mongodb;
         if (eq(t, "novadb") or eq(t, "nova")) return .nova;
+        if (eq(t, "surrealdb") or eq(t, "surreal") or eq(t, "sdb")) return .surreal;
         // WodenBase：MySQL 协议族（反引号 / `?` / AUTO_INCREMENT / LAST_INSERT_ID 同 MySQL），
         // 方言复用 MySQL；版本串 `8.0.46-wodenbase-…` 会被 ServerVersion 识别为 wodenbase，
         // 自动打开 RETURNING 等扩展特性（见 Features）。
@@ -97,6 +100,7 @@ pub const DatabaseKind = enum {
             .sqlce => "SqlCe",
             .mongodb => "MongoDb",
             .nova => "NovaDb",
+            .surreal => "SurrealDB",
         };
     }
 
@@ -139,7 +143,8 @@ pub const DatabaseKind = enum {
     pub fn pushQuoted(self: DatabaseKind, b: *Buf, ident: []const u8) !void {
         const style: struct { open: u8, close: u8, escape: u8 } = switch (self) {
             // NovaDb 虽是 `RemoteDb` 子类，但 `C# NovaDb.cs:89-91` 的 FormatName 用反引号
-            .mysql, .clickhouse, .tdengine, .nova => .{ .open = '`', .close = '`', .escape = '`' },
+            // SurrealQL 同样用反引号引用标识符
+            .mysql, .clickhouse, .tdengine, .nova, .surreal => .{ .open = '`', .close = '`', .escape = '`' },
             .sqlserver, .access, .sqlce => .{ .open = '[', .close = ']', .escape = ']' },
             else => .{ .open = '"', .close = '"', .escape = '"' },
         };
@@ -192,7 +197,8 @@ pub const DatabaseKind = enum {
     pub fn rewritePlaceholdersAlloc(self: DatabaseKind, gpa: std.mem.Allocator, sql: []const u8) ![]u8 {
         // 这三种方言本来就认 `?`，不必改写
         if (self == .sqlite or self == .mysql or self == .hana or self == .iris or self == .tdengine or
-            self == .db2 or self == .firebird or self == .access or self == .duckdb or self == .clickhouse or self == .nova)
+            self == .db2 or self == .firebird or self == .access or self == .duckdb or self == .clickhouse or self == .nova or
+            self == .surreal)
         {
             return gpa.dupe(u8, sql);
         }
@@ -574,6 +580,23 @@ pub const DatabaseKind = enum {
                 .guid => gpa.dupe(u8, "NCHAR(36)"),
                 .vector => gpa.dupe(u8, "text"),
             },
+            // SurrealDB（SurrealQL）的类型系统：可空列用 `option<T>`，向量用 `array<float, N>`
+            .surreal => blk: {
+                const base: []u8 = switch (col.data_type) {
+                    .boolean => try gpa.dupe(u8, "bool"),
+                    .byte, .int16, .int32, .int64 => try gpa.dupe(u8, "int"),
+                    .single, .double => try gpa.dupe(u8, "float"),
+                    .decimal => try gpa.dupe(u8, "decimal"),
+                    .string, .guid => try gpa.dupe(u8, "string"),
+                    .datetime => try gpa.dupe(u8, "datetime"),
+                    .binary => try gpa.dupe(u8, "bytes"),
+                    .json => try gpa.dupe(u8, "object"),
+                    .vector => try surrealVectorTypeAlloc(gpa, col),
+                };
+                if (!col.nullable) break :blk base;
+                defer gpa.free(base);
+                break :blk try std.fmt.allocPrint(gpa, "option<{s}>", .{base});
+            },
             else => error.Unsupported,
         };
     }
@@ -651,6 +674,8 @@ pub const DatabaseKind = enum {
     /// 生成索引创建语句（null = 无列 / 该方言不支持该形式，可忽略）。
     pub fn createIndexAlloc(self: DatabaseKind, gpa: std.mem.Allocator, table: *const TableMeta, idx: IndexMeta) !?[]u8 {
         if (!self.isImplemented()) return error.Unsupported;
+        // SurrealDB：`DEFINE INDEX … FIELDS … [FULLTEXT ANALYZER …|HNSW …]`（语法与 SQL 完全不同）
+        if (self == .surreal) return try createSurrealIndexAlloc(gpa, self, table, idx);
 
         // wodenbase 扩展索引（FULLTEXT / HNSW / IVF / 部分索引 WHERE）：走单独的 DDL 生成
         if (idx.method != .btree or trimmedOpt(idx.where_clause) != null) {
@@ -796,6 +821,8 @@ pub const DatabaseKind = enum {
     /// 生成建表语句（表 + 索引 + 序列）。
     pub fn createTableAlloc(self: DatabaseKind, gpa: std.mem.Allocator, table: *const TableMeta) ![][]u8 {
         if (!self.isImplemented()) return error.Unsupported;
+        // SurrealDB：`DEFINE TABLE … SCHEMAFULL` + 每列 `DEFINE FIELD` + 自增序列 + 索引
+        if (self == .surreal) return try createSurrealTableAlloc(gpa, self, table);
 
         var stmts: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -902,6 +929,17 @@ pub const DatabaseKind = enum {
         if (!self.isImplemented()) return error.Unsupported;
 
         const ftype = try self.fieldTypeAlloc(gpa, col);
+        if (self == .surreal) {
+            defer gpa.free(ftype);
+            var sb = Buf.init(gpa);
+            defer sb.deinit();
+            try sb.add("DEFINE FIELD IF NOT EXISTS ");
+            try self.pushQuoted(&sb, table.effectiveColumnName(@constCast(&col)));
+            try sb.add(" ON TABLE ");
+            try self.pushQuoted(&sb, table.effectiveTableName());
+            try sb.fmt(" TYPE {s}", .{ftype});
+            return sb.toOwnedSlice();
+        }
         defer gpa.free(ftype);
 
         var b = Buf.init(gpa);
@@ -939,6 +977,14 @@ pub const DatabaseKind = enum {
     /// 删除列（仅 Full 档使用；SQLite 不支持列级删除语法差异，见 DH.NCode 各驱动实现）。
     pub fn dropColumnAlloc(self: DatabaseKind, gpa: std.mem.Allocator, table_name: []const u8, column_name: []const u8) !?[]u8 {
         if (!self.isImplemented()) return error.Unsupported;
+        if (self == .surreal) {
+            const qt = try self.quoteAlloc(gpa, table_name);
+            defer gpa.free(qt);
+            const qc = try self.quoteAlloc(gpa, column_name);
+            defer gpa.free(qc);
+            const sql = try std.fmt.allocPrint(gpa, "REMOVE FIELD IF EXISTS {s} ON TABLE {s}", .{ qc, qt });
+            return sql;
+        }
         var b = Buf.init(gpa);
         defer b.deinit();
         try b.add("Alter Table ");
@@ -951,6 +997,15 @@ pub const DatabaseKind = enum {
     /// 删除索引（`table_name` 仅在 MySQL / SQL Server 语法里需要）。
     pub fn dropIndexAlloc(self: DatabaseKind, gpa: std.mem.Allocator, index_name: []const u8, table_name: ?[]const u8) !?[]u8 {
         if (!self.isImplemented()) return error.Unsupported;
+        if (self == .surreal) {
+            const t = table_name orelse return null;
+            const qt = try self.quoteAlloc(gpa, t);
+            defer gpa.free(qt);
+            const qi = try self.quoteAlloc(gpa, index_name);
+            defer gpa.free(qi);
+            const sql = try std.fmt.allocPrint(gpa, "REMOVE INDEX IF EXISTS {s} ON TABLE {s}", .{ qi, qt });
+            return sql;
+        }
         var b = Buf.init(gpa);
         defer b.deinit();
         switch (self) {
@@ -979,6 +1034,11 @@ pub const DatabaseKind = enum {
     /// 删除表（人工/工具用；自动迁移从不调用）。
     pub fn dropTableAlloc(self: DatabaseKind, gpa: std.mem.Allocator, table_name: []const u8) ![]u8 {
         if (!self.isImplemented()) return error.Unsupported;
+        if (self == .surreal) {
+            const qt = try self.quoteAlloc(gpa, table_name);
+            defer gpa.free(qt);
+            return std.fmt.allocPrint(gpa, "REMOVE TABLE IF EXISTS {s}", .{qt});
+        }
         var b = Buf.init(gpa);
         defer b.deinit();
         try b.add("Drop Table ");
@@ -998,6 +1058,15 @@ pub const DatabaseKind = enum {
 
         const ftype = try self.fieldTypeAlloc(gpa, col);
         defer gpa.free(ftype);
+
+        if (self == .surreal) {
+            const qt = try self.quoteAlloc(gpa, table.effectiveTableName());
+            defer gpa.free(qt);
+            const qc = try self.quoteAlloc(gpa, table.effectiveColumnName(@constCast(&col)));
+            defer gpa.free(qc);
+            const sql = try std.fmt.allocPrint(gpa, "DEFINE FIELD OVERWRITE {s} ON TABLE {s} TYPE {s}", .{ qc, qt, ftype });
+            return sql;
+        }
 
         const default_part = try columnDefaultSql(gpa, self, col);
         defer if (default_part) |d| gpa.free(d);
@@ -1131,6 +1200,8 @@ pub const DatabaseKind = enum {
                 }
                 return std.fmt.allocPrint(gpa, "Select Top {d} * From ({s}) T0", .{ size, inner });
             },
+            // SurrealQL：`START n LIMIT m`
+            .surreal => try b.fmt(" START {d} LIMIT {d}", .{ offset, size }),
             else => try b.fmt(" LIMIT {d} OFFSET {d}", .{ size, offset }),
         }
         return b.toOwnedSlice();
@@ -1177,6 +1248,8 @@ pub const ServerVersion = struct {
         tdengine = 6,
         /// wodenbase（MySQL 协议族；版本串形如 `8.0.46-wodenbase-1.2.1-20261230`）
         wodenbase = 7,
+        /// SurrealDB（`GET /version` 回 `surrealdb-4.1.0-nightly-2026…`）
+        surreal = 8,
     };
 
     /// 解析服务端版本串。认得的形态（**均来自真库实测**）：
@@ -1242,6 +1315,7 @@ pub const ServerVersion = struct {
             .postgresql => " PostgreSQL",
             .tdengine => " TDengine",
             .wodenbase => " WodenBase",
+            .surreal => " SurrealDB",
         };
         return std.fmt.allocPrint(gpa, "{d}.{d}.{d}{s}", .{ self.major, self.minor, self.patch, suffix });
     }
@@ -1256,6 +1330,7 @@ fn indexOfDigit(s: []const u8) ?usize {
 
 fn detectFlavor(raw: []const u8) ServerVersion.Flavor {
     if (indexOfIgnoreCaseAscii(raw, "wodenbase") != null) return .wodenbase;
+    if (indexOfIgnoreCaseAscii(raw, "surrealdb") != null) return .surreal;
     if (indexOfIgnoreCaseAscii(raw, "mariadb") != null) return .mariadb;
     if (indexOfIgnoreCaseAscii(raw, "percona") != null) return .percona;
     if (indexOfIgnoreCaseAscii(raw, "sqlite") != null) return .sqlite;
@@ -1389,10 +1464,24 @@ fn renderDefault(gpa: std.mem.Allocator, kind: DatabaseKind, default: []const u8
         const is_false = eq(trimmed, "false") or std.mem.eql(u8, trimmed, "0");
         if (is_true or is_false) {
             const v = is_true;
+            if (kind == .surreal) return gpa.dupe(u8, if (v) "true" else "false");
             if (kind.isPostgresFamily()) return gpa.dupe(u8, if (v) "TRUE" else "FALSE");
             return gpa.dupe(u8, if (v) "1" else "0");
         }
         return gpa.dupe(u8, "0");
+    }
+
+    // SurrealQL：字符串用**反斜杠**转义（`''` 双写不是它的转义）
+    if (kind == .surreal) {
+        var sb = Buf.init(gpa);
+        defer sb.deinit();
+        try sb.add("'");
+        for (trimmed) |c| {
+            if (c == '\\' or c == '\'') try sb.addByte('\\');
+            try sb.addByte(c);
+        }
+        try sb.add("'");
+        return sb.toOwnedSlice();
     }
 
     // 字符串型：已带引号不重复包裹
@@ -1435,6 +1524,138 @@ fn vectorTypeAlloc(gpa: std.mem.Allocator, col: ColumnMeta) ![]u8 {
     if (col.length <= 0) return gpa.dupe(u8, "vector");
     const elem = col.vector_type orelse return std.fmt.allocPrint(gpa, "VECTOR({d})", .{col.length});
     return std.fmt.allocPrint(gpa, "VECTOR({d}, {s})", .{ col.length, elem });
+}
+
+/// SurrealDB 向量列类型：`array<float, N>`（`N` = `Length` 维度）；未给维度时为 `array<float>`。
+fn surrealVectorTypeAlloc(gpa: std.mem.Allocator, col: ColumnMeta) ![]u8 {
+    if (col.length > 0) return std.fmt.allocPrint(gpa, "array<float, {d}>", .{col.length});
+    return gpa.dupe(u8, "array<float>");
+}
+
+/// SurrealDB 自增序列名（`seq_{表}_{列}`，由 `sequence::nextval('…')` 引用）。
+fn surrealIdentitySequenceAlloc(gpa: std.mem.Allocator, table_name: []const u8, column_name: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "seq_{s}_{s}", .{ table_name, column_name });
+}
+
+/// 向量距离度量：模型写法（`Cosine`/`L2`/`Dot`/…）→ SurrealQL `DIST` 关键字。
+fn surrealDistance(metric: []const u8) []const u8 {
+    const t = std.mem.trim(u8, metric, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "cosine")) return "COSINE";
+    if (std.ascii.eqlIgnoreCase(t, "l2") or std.ascii.eqlIgnoreCase(t, "euclidean") or
+        std.ascii.eqlIgnoreCase(t, "l2_distance")) return "EUCLIDEAN";
+    if (std.ascii.eqlIgnoreCase(t, "dot") or std.ascii.eqlIgnoreCase(t, "inner_product") or
+        std.ascii.eqlIgnoreCase(t, "ip")) return "INNER_PRODUCT";
+    if (std.ascii.eqlIgnoreCase(t, "hamming")) return "HAMMING";
+    if (std.ascii.eqlIgnoreCase(t, "jaccard")) return "JACCARD";
+    if (std.ascii.eqlIgnoreCase(t, "manhattan") or std.ascii.eqlIgnoreCase(t, "l1")) return "MANHATTAN";
+    if (std.ascii.eqlIgnoreCase(t, "chebyshev")) return "CHEBYSHEV";
+    return "EUCLIDEAN";
+}
+
+/// SurrealDB 建表 DDL：`DEFINE TABLE` + 每列 `DEFINE FIELD` + 自增 `DEFINE SEQUENCE` + 索引。
+fn createSurrealTableAlloc(gpa: std.mem.Allocator, kind: DatabaseKind, table: *const TableMeta) ![][]u8 {
+    const tname = table.effectiveTableName();
+    const qt = try kind.quoteAlloc(gpa, tname);
+    defer gpa.free(qt);
+
+    var stmts: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (stmts.items) |s| gpa.free(s);
+        stmts.deinit(gpa);
+    }
+
+    try stmts.append(gpa, try std.fmt.allocPrint(gpa, "DEFINE TABLE IF NOT EXISTS {s} SCHEMAFULL", .{qt}));
+
+    for (table.columns) |col| {
+        const cname = table.effectiveColumnName(@constCast(&col));
+        const qc = try kind.quoteAlloc(gpa, cname);
+        defer gpa.free(qc);
+        const ftype = try kind.fieldTypeAlloc(gpa, col);
+        defer gpa.free(ftype);
+
+        var stmt = Buf.init(gpa);
+        defer stmt.deinit();
+        try stmt.fmt("DEFINE FIELD IF NOT EXISTS {s} ON TABLE {s} TYPE {s}", .{ qc, qt, ftype });
+
+        if (col.identity) {
+            const seq = try surrealIdentitySequenceAlloc(gpa, tname, cname);
+            defer gpa.free(seq);
+            const qseq = try kind.quoteAlloc(gpa, seq);
+            defer gpa.free(qseq);
+            try stmts.append(gpa, try std.fmt.allocPrint(
+                gpa,
+                "DEFINE SEQUENCE IF NOT EXISTS {s} BATCH 1 START 1",
+                .{qseq},
+            ));
+            try stmt.fmt(" DEFAULT sequence::nextval('{s}')", .{seq});
+        } else if (try columnDefaultSql(gpa, kind, col)) |d| {
+            defer gpa.free(d);
+            try stmt.fmt(" DEFAULT {s}", .{d});
+        }
+        try stmts.append(gpa, try stmt.toOwnedSlice());
+    }
+
+    for (table.indexes) |idx| {
+        if (try createSurrealIndexAlloc(gpa, kind, table, idx)) |sql| try stmts.append(gpa, sql);
+    }
+
+    return try stmts.toOwnedSlice(gpa);
+}
+
+/// SurrealDB 索引 DDL：
+/// `DEFINE INDEX IF NOT EXISTS 名 ON TABLE 表 FIELDS 列… [FULLTEXT ANALYZER … | HNSW …] [UNIQUE]`。
+fn createSurrealIndexAlloc(gpa: std.mem.Allocator, kind: DatabaseKind, table: *const TableMeta, idx: IndexMeta) !?[]u8 {
+    if (idx.columns.len == 0) return null;
+
+    const index_name = try kind.indexNameAlloc(gpa, table, idx);
+    defer gpa.free(index_name);
+    const qi = try kind.quoteAlloc(gpa, index_name);
+    defer gpa.free(qi);
+    const qt = try kind.quoteAlloc(gpa, table.effectiveTableName());
+    defer gpa.free(qt);
+
+    var b = Buf.init(gpa);
+    defer b.deinit();
+    try b.fmt("DEFINE INDEX IF NOT EXISTS {s} ON TABLE {s} FIELDS ", .{ qi, qt });
+    for (idx.columns, 0..) |column_name, i| {
+        if (i > 0) try b.add(", ");
+        if (table.column(column_name)) |col| {
+            try kind.pushQuoted(&b, table.effectiveColumnName(col));
+        } else {
+            try kind.pushQuoted(&b, column_name);
+        }
+    }
+
+    switch (idx.method) {
+        .fulltext => try b.add(" FULLTEXT ANALYZER ascii"),
+        .hnsw, .ivf => {
+            // SurrealDB 没有 IVF：向量索引一律 HNSW
+            var dim: i32 = 1;
+            if (idx.columns.len > 0) {
+                if (table.column(idx.columns[0])) |col| {
+                    if (col.length > 0) dim = col.length;
+                }
+            }
+            try b.fmt(" HNSW DIMENSION {d}", .{dim});
+            if (trimmedOpt(idx.metric)) |metric| try b.fmt(" DIST {s}", .{surrealDistance(metric)});
+            if (idx.m) |v| try b.fmt(" M {d}", .{v});
+            if (idx.ef_construction) |v| try b.fmt(" EFC {d}", .{v});
+        },
+        .btree => {},
+    }
+
+    if (idx.unique and idx.method != .fulltext) try b.add(" UNIQUE");
+
+    // SurrealDB 4.x 没有内置 analyzer（实测 `ANALYZER ascii` 报 `The analyzer 'ascii' does not exist`）：
+    // 全文索引前先 `DEFINE ANALYZER IF NOT EXISTS`（幂等；两条语句一次请求发过去）
+    if (idx.method == .fulltext) {
+        var out = Buf.init(gpa);
+        defer out.deinit();
+        try out.add("DEFINE ANALYZER IF NOT EXISTS ascii TOKENIZERS class FILTERS lowercase; ");
+        try out.add(b.slice());
+        return try out.toOwnedSlice();
+    }
+    return try b.toOwnedSlice();
 }
 
 fn trimmedOpt(text: ?[]const u8) ?[]const u8 {
@@ -1664,6 +1885,70 @@ test "wodenbase：向量列类型与扩展索引 DDL（FULLTEXT / HNSW / IVF / �
     // 非 MySQL 家族没有这套语法 → 返回 null（不硬写错语法）
     try std.testing.expect((try DatabaseKind.sqlite.createIndexAlloc(a, &tbl, tbl.indexes[1])) == null);
     try std.testing.expect((try DatabaseKind.postgresql.createIndexAlloc(a, &tbl, tbl.indexes[2])) == null);
+}
+
+test "SurrealDB：建表 / 索引 / 分页 DDL" {
+    const a = std.testing.allocator;
+    const tbl = TableMeta{
+        .name = "sr_doc",
+        .table_name = "sr_doc",
+        .columns = &[_]ColumnMeta{
+            .{ .name = "Id", .data_type = .int32, .identity = true, .primary_key = true },
+            .{ .name = "Body", .data_type = .string, .length = 200, .nullable = true },
+            .{ .name = "Emb", .data_type = .vector, .length = 4, .nullable = true },
+        },
+        .indexes = &[_]IndexMeta{
+            .{ .name = "ix_ft", .columns = &.{"Body"}, .method = .fulltext },
+            .{ .name = "ix_hnsw", .columns = &.{"Emb"}, .method = .hnsw, .metric = "Cosine", .m = 8, .ef_construction = 64 },
+            .{ .name = "ix_uniq", .columns = &.{"Body"}, .unique = true },
+        },
+    };
+
+    const stmts = try DatabaseKind.surreal.createTableAlloc(a, &tbl);
+    defer {
+        for (stmts) |st| a.free(st);
+        a.free(stmts);
+    }
+    try std.testing.expectEqual(@as(usize, 8), stmts.len);
+    try std.testing.expectEqualStrings("DEFINE TABLE IF NOT EXISTS `sr_doc` SCHEMAFULL", stmts[0]);
+    try std.testing.expectEqualStrings("DEFINE SEQUENCE IF NOT EXISTS `seq_sr_doc_Id` BATCH 1 START 1", stmts[1]);
+    try std.testing.expectEqualStrings(
+        "DEFINE FIELD IF NOT EXISTS `Id` ON TABLE `sr_doc` TYPE int DEFAULT sequence::nextval('seq_sr_doc_Id')",
+        stmts[2],
+    );
+    try std.testing.expectEqualStrings("DEFINE FIELD IF NOT EXISTS `Body` ON TABLE `sr_doc` TYPE option<string>", stmts[3]);
+    try std.testing.expectEqualStrings("DEFINE FIELD IF NOT EXISTS `Emb` ON TABLE `sr_doc` TYPE option<array<float, 4>>", stmts[4]);
+    try std.testing.expectEqualStrings(
+        "DEFINE ANALYZER IF NOT EXISTS ascii TOKENIZERS class FILTERS lowercase; " ++
+            "DEFINE INDEX IF NOT EXISTS `ix_ft` ON TABLE `sr_doc` FIELDS `Body` FULLTEXT ANALYZER ascii",
+        stmts[5],
+    );
+    try std.testing.expectEqualStrings(
+        "DEFINE INDEX IF NOT EXISTS `ix_hnsw` ON TABLE `sr_doc` FIELDS `Emb` HNSW DIMENSION 4 DIST COSINE M 8 EFC 64",
+        stmts[6],
+    );
+    try std.testing.expectEqualStrings(
+        "DEFINE INDEX IF NOT EXISTS `ix_uniq` ON TABLE `sr_doc` FIELDS `Body` UNIQUE",
+        stmts[7],
+    );
+
+    // 分页：SurrealQL 是 `START n LIMIT m`
+    const paged = try DatabaseKind.surreal.applyPagingAlloc(a, "SELECT * FROM `sr_doc`", "ORDER BY `Id` ASC", 20, 10);
+    defer a.free(paged);
+    try std.testing.expectEqualStrings("SELECT * FROM `sr_doc` ORDER BY `Id` ASC START 20 LIMIT 10", paged);
+
+    // 删列 / 删索引 / 删表 / 改列
+    const drop_col = (try DatabaseKind.surreal.dropColumnAlloc(a, "sr_doc", "Body")).?;
+    defer a.free(drop_col);
+    try std.testing.expectEqualStrings("REMOVE FIELD IF EXISTS `Body` ON TABLE `sr_doc`", drop_col);
+
+    const drop_idx = (try DatabaseKind.surreal.dropIndexAlloc(a, "ix_ft", "sr_doc")).?;
+    defer a.free(drop_idx);
+    try std.testing.expectEqualStrings("REMOVE INDEX IF EXISTS `ix_ft` ON TABLE `sr_doc`", drop_idx);
+
+    const drop_tbl = try DatabaseKind.surreal.dropTableAlloc(a, "sr_doc");
+    defer a.free(drop_tbl);
+    try std.testing.expectEqualStrings("REMOVE TABLE IF EXISTS `sr_doc`", drop_tbl);
 }
 
 test "MySQL longtext 索引自动加前缀长度" {

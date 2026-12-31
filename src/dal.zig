@@ -18,6 +18,7 @@ const tds = @import("zzig").tds;
 const tdengine = @import("zzig").tdengine;
 const influxdb = @import("zzig").influxdb;
 const clickhouse = @import("zzig").clickhouse;
+const surreal = @import("zzig").surreal;
 const mongodb = @import("zzig").mongodb;
 const session_mod = @import("session.zig");
 const Session = session_mod.Session;
@@ -572,6 +573,20 @@ pub const Dal = struct {
                     .strategy = readwrite.Strategy.init(gpa),
                 };
             },
+            .surreal => {
+                if (opts_owned.server.len == 0 and opts_owned.data_source.len > 0) {
+                    opts_owned.server = try gpa.dupe(u8, opts_owned.data_source);
+                }
+                if (opts_owned.server.len == 0) return error.NoConnection;
+                // 端口缺省以方言为准（SurrealDB HTTP 8000）
+                if (opts_owned.port == 3306) opts_owned.port = surreal.default_port;
+                return Dal{
+                    .gpa = gpa,
+                    .model = m,
+                    .opts = opts_owned,
+                    .strategy = readwrite.Strategy.init(gpa),
+                };
+            },
             .mongodb => {
                 if (opts_owned.server.len == 0 and opts_owned.data_source.len > 0) {
                     opts_owned.server = try gpa.dupe(u8, opts_owned.data_source);
@@ -989,6 +1004,23 @@ pub const Dal = struct {
                 });
                 return Session.initWithDriver(self.gpa, .clickhouse, .{ .clickhouse = conn });
             },
+            .surreal => {
+                // SurrealDB：HTTP `/sql`，名字空间 / 库走请求头；`Server` 也可直接给 `http(s)://host:port`
+                const use_url = std.ascii.startsWithIgnoreCase(opts.server, "http");
+                const conn = try surreal.Conn.open(self.gpa, .{
+                    .base_url = if (use_url) opts.server else "",
+                    .host = if (use_url) "127.0.0.1" else opts.server,
+                    .port = opts.port,
+                    .tls = std.ascii.startsWithIgnoreCase(opts.server, "https"),
+                    .user = if (opts.user.len > 0) opts.user else "root",
+                    .password = if (opts.password.len > 0) opts.password else "root",
+                    // 连接串的 `Bucket` / `Database` 分别当名字空间 / 库；没配名字空间就用库名
+                    .namespace = if (opts.bucket.len > 0) opts.bucket else opts.database,
+                    .database = if (opts.database.len > 0) opts.database else "test",
+                    .timeout_ms = opts.timeout_ms,
+                });
+                return Session.initWithDriver(self.gpa, .surreal, .{ .surreal = conn });
+            },
             .mongodb => {
                 // 连接串可写 `mongodb://host:port/db`（Server 键直接给 URL）或分散键
                 const conn = try mongodb.Conn.open(self.gpa, .{
@@ -1061,6 +1093,8 @@ pub const Dal = struct {
         return switch (self.opts.provider) {
             .sqlite => !std.mem.eql(u8, self.opts.data_source, ":memory:"),
             .mysql, .postgresql, .sqlserver, .tdengine, .influxdb, .clickhouse, .mongodb, .nova, .kingbase, .highgo, .vastbase => true,
+            // SurrealDB：HTTP 无状态，池化安全（每次请求自带 ns/db 头）
+            .surreal => true,
             .oracle => true,
             .hana, .firebird, .db2, .dameng, .iris, .access, .sqlce => true,
             else => false,
@@ -1583,6 +1617,35 @@ pub const Dal = struct {
     /// MySQL/PG 多一次握手——只在第一次发生，换来「新语法自动生效 + 老库自动降级」。
     fn probeVersionOnce(self: *Dal, opts: *const ConnectionOptions) void {
         if (self.probe_code.load(.acquire) != probe_unset) return;
+
+        // SurrealDB：版本在 HTTP 头 `GET /version`（不是 SQL），单独探一次；
+        // 版本串形如 `surrealdb-4.1.0-nightly-2026-…`，解析出 `4.1.0` 即可。
+        if (opts.provider == .surreal) {
+            var tmp = self.openDriverSession(opts) catch |e| {
+                self.probe_code.store(probe_failed, .release);
+                std.debug.print("[zcode] SurrealDB 版本探测失败（建临时会话）：{s}\n", .{@errorName(e)});
+                return;
+            };
+            defer tmp.deinit();
+            const conn = switch (tmp.driver) {
+                .surreal => |*c| c,
+                else => unreachable,
+            };
+            const raw = conn.serverVersionAlloc(self.gpa) catch {
+                self.probe_code.store(probe_failed, .release);
+                return;
+            };
+            defer self.gpa.free(raw);
+            const parsed = dialect.ServerVersion.parse(raw) orelse {
+                self.probe_code.store(probe_failed, .release);
+                std.debug.print("[zcode] SurrealDB 版本串无法解析：{s}\n", .{raw});
+                return;
+            };
+            var resolved = parsed;
+            resolved.flavor = .surreal;
+            self.probe_code.store(packServerVersion(resolved), .release);
+            return;
+        }
 
         const sql = switch (opts.provider) {
             .sqlite => "SELECT sqlite_version()",
@@ -3029,7 +3092,7 @@ fn existingIndexSpecs(
     table_name: []const u8,
 ) !?[]ExistingIndex {
     switch (kind) {
-        .sqlite, .mysql, .sqlserver => {},
+        .sqlite, .mysql, .sqlserver, .surreal => {},
         else => return null,
     }
 
@@ -3044,6 +3107,31 @@ fn existingIndexSpecs(
     }
 
     switch (kind) {
+        .surreal => {
+            // `INFO FOR TABLE` 的 `indexes` map：`DEFINE INDEX … FIELDS …` 原文
+            const entries = try surrealInfoEntries(s, gpa, table_name, "indexes");
+            defer freeSurrealInfoEntries(gpa, entries);
+            for (entries) |e| {
+                const method: model.IndexMethod = if (std.mem.indexOf(u8, e.define, " HNSW ") != null)
+                    .hnsw
+                else if (std.mem.indexOf(u8, e.define, " FULLTEXT ") != null)
+                    .fulltext
+                else
+                    .btree;
+                const unique = std.mem.indexOf(u8, e.define, " UNIQUE") != null;
+                const fields = surrealDefineClause(e.define, "FIELDS ") orelse {
+                    // 读不到列（表达式索引）→ 按「列未知」记一条
+                    try appendIndexSpecEx(&list, gpa, e.name, unique, null, method, false);
+                    continue;
+                };
+                var parts = std.mem.splitScalar(u8, fields, ',');
+                while (parts.next()) |raw| {
+                    const col = std.mem.trim(u8, raw, " \t`");
+                    if (col.len == 0) continue;
+                    try appendIndexSpecEx(&list, gpa, e.name, unique, col, method, false);
+                }
+            }
+        },
         .sqlite => {
             const quoted = try kind.quoteAlloc(gpa, table_name);
             defer gpa.free(quoted);
@@ -3228,9 +3316,105 @@ fn tableExists(s: *Session, kind: DatabaseKind, name: []const u8) !bool {
             "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1 LIMIT 1",
             &.{.{ .text = name }},
         ),
+        // SurrealDB 没有 information_schema：`INFO FOR DB` 的 `tables` map 就是表清单
+        .surreal => return surrealHasTable(s, name),
         else => return error.Unsupported,
     };
     return rows.len > 0;
+}
+
+// ── SurrealDB 结构查询（`INFO FOR DB` / `INFO FOR TABLE` 的 DEFINE 文本）──────────
+
+/// SurrealDB：`INFO FOR DB` 的 `tables` map 里是否有该表。
+fn surrealHasTable(s: *Session, name: []const u8) !bool {
+    var arena = std.heap.ArenaAllocator.init(s.gpa);
+    defer arena.deinit();
+    const rows = try s.queryRows("INFO FOR DB", &.{});
+    if (rows.len == 0) return false;
+    const tables_json = blk: {
+        const v = rows[0].get("tables") orelse return false;
+        break :blk v.asText() orelse return false;
+    };
+    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), tables_json, .{}) catch return false;
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return false,
+    };
+    return obj.get(name) != null;
+}
+
+/// SurrealDB：`INFO FOR TABLE \`t\`` 里某个 map（`fields` / `indexes`）的「名字 → DEFINE 文本」。
+/// 返回的字符串都分配在 `gpa` 上（调用方按 `Entry` 释放）。
+const SurrealInfoEntry = struct {
+    name: []const u8,
+    define: []const u8,
+};
+
+fn surrealInfoEntries(s: *Session, gpa: std.mem.Allocator, table_name: []const u8, key: []const u8) ![]SurrealInfoEntry {
+    var list: std.ArrayList(SurrealInfoEntry) = .empty;
+    errdefer {
+        for (list.items) |e| {
+            gpa.free(e.name);
+            gpa.free(e.define);
+        }
+        list.deinit(gpa);
+    }
+
+    var arena = std.heap.ArenaAllocator.init(s.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const quoted = try DatabaseKind.surreal.quoteAlloc(a, table_name);
+    const sql = try std.fmt.allocPrint(a, "INFO FOR TABLE {s}", .{quoted});
+    const rows = try s.queryRows(sql, &.{});
+    if (rows.len == 0) return list.toOwnedSlice(gpa);
+    const json = blk: {
+        const v = rows[0].get(key) orelse return list.toOwnedSlice(gpa);
+        break :blk v.asText() orelse return list.toOwnedSlice(gpa);
+    };
+    const parsed = std.json.parseFromSlice(std.json.Value, a, json, .{}) catch return list.toOwnedSlice(gpa);
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return list.toOwnedSlice(gpa),
+    };
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        const define = switch (kv.value_ptr.*) {
+            .string => |t| t,
+            else => continue,
+        };
+        try list.append(gpa, .{
+            .name = try gpa.dupe(u8, kv.key_ptr.*),
+            .define = try gpa.dupe(u8, define),
+        });
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+fn freeSurrealInfoEntries(gpa: std.mem.Allocator, entries: []SurrealInfoEntry) void {
+    for (entries) |e| {
+        gpa.free(e.name);
+        gpa.free(e.define);
+    }
+    gpa.free(entries);
+}
+
+/// 取 DEFINE 文本里某子句的值（到下一个子句关键字为止）。
+fn surrealDefineClause(define: []const u8, key: []const u8) ?[]const u8 {
+    const pos = std.mem.indexOf(u8, define, key) orelse return null;
+    const rest = define[pos + key.len ..];
+    var end = rest.len;
+    const kws = [_][]const u8{
+        " DEFAULT ", " VALUE ",    " ASSERT ",  " PERMISSIONS ", " READONLY",
+        " REFERENCE", " FLEXIBLE", " COMMENT ", " UNIQUE",       " HNSW ",
+        " FULLTEXT ", " SEARCH ",  " FIELDS ",
+    };
+    for (kws) |kw| {
+        if (std.mem.indexOf(u8, rest, kw)) |p| {
+            if (p < end) end = p;
+        }
+    }
+    const value = std.mem.trim(u8, rest[0..end], " \t");
+    return if (value.len == 0) null else value;
 }
 
 fn indexExists(s: *Session, kind: DatabaseKind, name: []const u8) !bool {
@@ -3284,6 +3468,15 @@ fn existingColumns(s: *Session, gpa: std.mem.Allocator, kind: DatabaseKind, tabl
             for (rows) |row| {
                 if (row.values.len == 0) continue;
                 if (row.values[0].asText()) |text| try list.append(gpa, try gpa.dupe(u8, text));
+            }
+        },
+        .surreal => {
+            // `INFO FOR TABLE` 的 `fields` map 键即列名（嵌套字段写作 `a.b`，跳过）
+            const entries = try surrealInfoEntries(s, gpa, table_name, "fields");
+            defer freeSurrealInfoEntries(gpa, entries);
+            for (entries) |e| {
+                if (std.mem.indexOfScalar(u8, e.name, '.') != null) continue;
+                try list.append(gpa, try gpa.dupe(u8, e.name));
             }
         },
         .sqlserver => {
@@ -3360,6 +3553,21 @@ fn existingColumnInfos(s: *Session, gpa: std.mem.Allocator, kind: DatabaseKind, 
     }
 
     switch (kind) {
+        .surreal => {
+            const entries = try surrealInfoEntries(s, gpa, table_name, "fields");
+            defer freeSurrealInfoEntries(gpa, entries);
+            for (entries) |e| {
+                if (std.mem.indexOfScalar(u8, e.name, '.') != null) continue;
+                const ty = surrealDefineClause(e.define, "TYPE ") orelse "";
+                // `INFO FOR TABLE` 把 `option<T>` 规范化成 `none | T`
+                const nullable = std.mem.startsWith(u8, ty, "option<") or std.mem.startsWith(u8, ty, "none |");
+                try list.append(gpa, .{
+                    .name = try gpa.dupe(u8, e.name),
+                    .type_text = try gpa.dupe(u8, ty),
+                    .nullable = nullable,
+                });
+            }
+        },
         .sqlite => {
             const quoted = try DatabaseKind.sqlite.quoteAlloc(gpa, table_name);
             defer gpa.free(quoted);

@@ -1222,4 +1222,5 @@ test {
     _ = @import("integration_pg_driver.zig");
     _ = @import("integration_sync_for.zig");
     _ = @import("integration_wodenbase.zig");
+    _ = @import("integration_surreal.zig");
 }

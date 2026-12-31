@@ -248,17 +248,36 @@ pub const Where = struct {
                         // 空集合：IN → 恒假；NOT IN → 恒真（避免生成非法 SQL）
                         try out.add(if (cond.op == .in) "1 = 0" else "1 = 1");
                     } else {
+                        // SurrealQL 的集合字面量是 `[...]`（不是 SQL 的 `(…)`）
+                        const surreal = kind == .surreal;
                         try pushQuotedOrRaw(kind, out, cond.column);
-                        try out.add(if (cond.op == .in) " IN (" else " NOT IN (");
+                        if (cond.op == .in) {
+                            try out.add(if (surreal) " IN [" else " IN (");
+                        } else {
+                            try out.add(if (surreal) " NOT IN [" else " NOT IN (");
+                        }
                         for (cond.values, 0..) |value, position| {
                             if (position > 0) try out.add(", ");
                             try kind.pushPlaceholder(out, params.items.len);
                             try params.append(a, value);
                         }
-                        try out.addByte(')');
+                        try out.addByte(if (surreal) ']' else ')');
                     }
                 },
                 .between => {
+                    if (kind == .surreal) {
+                        // SurrealQL 没有 BETWEEN：展开成两个比较
+                        try pushQuotedOrRaw(kind, out, cond.column);
+                        try out.add(" >= ");
+                        try kind.pushPlaceholder(out, params.items.len);
+                        try params.append(a, cond.values[0]);
+                        try out.add(" AND ");
+                        try pushQuotedOrRaw(kind, out, cond.column);
+                        try out.add(" <= ");
+                        try kind.pushPlaceholder(out, params.items.len);
+                        try params.append(a, cond.values[1]);
+                        continue;
+                    }
                     try pushQuotedOrRaw(kind, out, cond.column);
                     try out.add(" BETWEEN ");
                     try kind.pushPlaceholder(out, params.items.len);
@@ -285,9 +304,24 @@ pub const Where = struct {
                     }
                 },
                 else => {
+                    // SurrealQL 没有 LIKE：用 `string::matches(字段, 正则)`
+                    if (kind == .surreal and (cond.op == .like or cond.op == .not_like)) {
+                        const pattern = cond.values[0].asText() orelse "";
+                        const regex = try likeToRegexAlloc(a, pattern);
+                        defer a.free(regex);
+                        if (cond.op == .not_like) try out.addByte('!');
+                        try out.add("string::matches(");
+                        try pushQuotedOrRaw(kind, out, cond.column);
+                        try out.add(", ");
+                        try kind.pushPlaceholder(out, params.items.len);
+                        try params.append(a, .{ .text = regex });
+                        try out.addByte(')');
+                        continue;
+                    }
                     const op_text: []const u8 = switch (cond.op) {
                         .eq => "=",
-                        .ne => "<>",
+                        // SurrealQL 的不等号是 `!=`（`<>` 不是它的运算符）
+                        .ne => if (kind == .surreal) "!=" else "<>",
                         .gt => ">",
                         .ge => ">=",
                         .lt => "<",
@@ -308,6 +342,26 @@ pub const Where = struct {
         try out.addByte(')');
     }
 };
+
+/// SQL `LIKE` 模式 → 正则（供 SurrealQL `string::matches` 用）：`%` → `.*`、`_` → `.`。
+fn likeToRegexAlloc(a: std.mem.Allocator, pattern: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.append(a, '^');
+    for (pattern) |ch| {
+        switch (ch) {
+            '%' => try out.appendSlice(a, ".*"),
+            '_' => try out.append(a, '.'),
+            '\\', '.', '^', '$', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|' => {
+                try out.append(a, '\\');
+                try out.append(a, ch);
+            },
+            else => try out.append(a, ch),
+        }
+    }
+    try out.append(a, '$');
+    return out.toOwnedSlice(a);
+}
 
 /// 列名 → SQL 片段：普通标识符按方言引用（`Table.Column` 逐段引用），含其它字符时原样输出。
 fn pushQuotedOrRaw(kind: DatabaseKind, out: *Buf, column: []const u8) !void {

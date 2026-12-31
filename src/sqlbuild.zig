@@ -130,6 +130,10 @@ pub fn insertWith(
     try b.add(" VALUES (");
     for (fields, 0..) |field, index| {
         if (index > 0) try b.add(", ");
+        if (surrealVectorLiteral(kind, table, try columnName(table, field.name), field.value)) |lit| {
+            try b.add(lit);
+            continue;
+        }
         try kind.pushPlaceholder(&b, index);
         try params.append(gpa, field.value);
     }
@@ -474,6 +478,12 @@ pub fn update(
         if (index > 0) try b.add(", ");
         try kind.pushQuoted(&b, try columnName(table, field.name));
         try b.add(" = ");
+        if (!field.accumulate) {
+            if (surrealVectorLiteral(kind, table, try columnName(table, field.name), field.value)) |lit| {
+                try b.add(lit);
+                continue;
+            }
+        }
         if (field.accumulate) {
             // 累加列：`col = col + ?`（对应 C# `Column@Additional`）
             try kind.pushQuoted(&b, try columnName(table, field.name));
@@ -595,9 +605,33 @@ pub fn delete(
             try f.renderInto(gpa, kind, &params, &b);
         }
     }
+    // SurrealDB 的 DELETE 默认 `result: []`（不回行）→ 影响行数恒 0；`RETURN BEFORE` 才回被删记录
+    if (kind == .surreal) try b.add(" RETURN BEFORE");
 
     const text = try b.toOwnedSlice();
     return .{ .text = text, .params = try params.toOwnedSlice(gpa) };
+}
+
+/// SurrealDB 向量列字面量内联。
+///
+/// ORM 侧按 wodenbase 的约定把向量传成文本 `[1,2,3,4]`（MySQL 的 `VECTOR` 认这种文本），
+/// 但 SurrealQL 的 `array<float, N>` 字段**只接受数组字面量**（传字符串报
+/// `Couldn't coerce … Expected none | array<float, 4> but found '[1,0,0,0]'`）。
+/// 这里把**向量列**的这类文本校验后直接内联成数组字面量（不进参数表）。
+fn surrealVectorLiteral(kind: DatabaseKind, table: *const TableMeta, column: []const u8, value: Value) ?[]const u8 {
+    if (kind != .surreal) return null;
+    const col = table.column(column) orelse return null;
+    if (col.data_type != .vector) return null;
+    const text = switch (value) {
+        .text => |t| t,
+        else => return null,
+    };
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '[' or trimmed[trimmed.len - 1] != ']') return null;
+    for (trimmed) |c| {
+        if (!(std.ascii.isDigit(c) or c == '.' or c == '-' or c == '+' or c == ',' or c == ' ' or c == 'e' or c == 'E' or c == '[' or c == ']')) return null;
+    }
+    return trimmed;
 }
 
 /// 组装 COUNT。
@@ -612,6 +646,21 @@ pub fn count(
 
     var params: std.ArrayList(Value) = .empty;
     errdefer params.deinit(gpa);
+
+    // SurrealQL 没有 `COUNT(*)`：聚合要写 `count()` 并带 `GROUP ALL`（否则按行分组）
+    if (kind == .surreal) {
+        try b.add("SELECT count() FROM ");
+        try kind.pushQuoted(&b, table_name);
+        if (filter) |f| {
+            if (!f.isEmpty()) {
+                try b.add(" WHERE ");
+                try f.renderInto(gpa, kind, &params, &b);
+            }
+        }
+        try b.add(" GROUP ALL");
+        const text = try b.toOwnedSlice();
+        return .{ .text = text, .params = try params.toOwnedSlice(gpa) };
+    }
 
     try b.add("SELECT COUNT(*) FROM ");
     try kind.pushQuoted(&b, table_name);

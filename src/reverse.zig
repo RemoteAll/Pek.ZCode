@@ -21,6 +21,7 @@ const Session = session_mod.Session;
 const DatabaseKind = @import("dialect.zig").DatabaseKind;
 const IndexMethod = @import("model.zig").IndexMethod;
 const Value = @import("zzig").db.Value;
+const Row = @import("zzig").db.Row;
 
 pub const Options = struct {
     /// `<Option><Namespace>`
@@ -158,8 +159,226 @@ pub fn readTables(a: std.mem.Allocator, s: *Session, opts: Options) ![]Table {
         .mysql => readMySql(a, s, opts),
         .postgresql => readPostgres(a, s, opts),
         .sqlserver => readSqlServer(a, s, opts),
+        .surreal => readSurreal(a, s, opts),
         else => error.Unsupported,
     };
+}
+
+// ── SurrealDB（INFO FOR DB / INFO FOR TABLE）────────────────────────────────
+//
+// SurrealDB 没有 `information_schema`：结构信息在 `INFO FOR DB` / `INFO FOR TABLE` 返回的
+// DEFINE 语句文本里（`fields` / `indexes` 两个 map 的值就是 `DEFINE …` 原文）。
+// 说明：SurrealDB 字段没有「序号」，列顺序按字段名字典序（模型里列顺序对它无意义）。
+
+fn readSurreal(a: std.mem.Allocator, s: *Session, opts: Options) ![]Table {
+    var list: std.ArrayList(Table) = .empty;
+    errdefer list.deinit(a);
+
+    const db = try s.queryRows("INFO FOR DB", &.{});
+    if (db.len == 0) return list.toOwnedSlice(a);
+    const tables_json = valueText(db[0].get("tables")) orelse return list.toOwnedSlice(a);
+    const parsed_tables = std.json.parseFromSlice(std.json.Value, a, tables_json, .{}) catch return list.toOwnedSlice(a);
+    const obj = switch (parsed_tables.value) {
+        .object => |o| o,
+        else => return list.toOwnedSlice(a),
+    };
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = obj.iterator();
+    while (it.next()) |kv| try names.append(a, kv.key_ptr.*);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+
+    for (names.items) |name| {
+        if (!wanted(opts, name)) continue;
+        const quoted = try DatabaseKind.surreal.quoteAlloc(a, name);
+        const sql = try std.fmt.allocPrint(a, "INFO FOR TABLE {s}", .{quoted});
+        const info = try s.queryRows(sql, &.{});
+        var cols: []const Column = &.{};
+        var idxs: []const Index = &.{};
+        if (info.len > 0) {
+            cols = try surrealFieldsOf(a, info[0]);
+            idxs = try surrealIndexesOf(a, info[0]);
+        }
+        try list.append(a, .{
+            .name = try a.dupe(u8, name),
+            .columns = cols,
+            .indexes = idxs,
+        });
+    }
+    return list.toOwnedSlice(a);
+}
+
+fn valueText(v: ?Value) ?[]const u8 {
+    const val = v orelse return null;
+    return val.asText();
+}
+
+/// `INFO FOR TABLE` 行的 `fields` → 列目录。
+fn surrealFieldsOf(a: std.mem.Allocator, row: Row) ![]const Column {
+    var cols: std.ArrayList(Column) = .empty;
+    const json = valueText(row.get("fields")) orelse return &.{};
+    const parsed = std.json.parseFromSlice(std.json.Value, a, json, .{}) catch return &.{};
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return &.{},
+    };
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = obj.iterator();
+    while (it.next()) |kv| try names.append(a, kv.key_ptr.*);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+
+    for (names.items) |name| {
+        // 嵌套字段在 INFO 里写作 `a.b`：顶层列才建模
+        if (std.mem.indexOfScalar(u8, name, '.') != null) continue;
+        const define = switch (obj.get(name) orelse continue) {
+            .string => |t| t,
+            else => continue,
+        };
+        try cols.append(a, try surrealFieldToColumn(a, name, define));
+    }
+    return cols.toOwnedSlice(a);
+}
+
+/// 一条 `DEFINE FIELD … ON TABLE … TYPE …` → `Column`。
+fn surrealFieldToColumn(a: std.mem.Allocator, name: []const u8, define: []const u8) !Column {
+    const ty = defineClause(define, "TYPE ") orelse "";
+    var inner = std.mem.trim(u8, ty, " \t");
+    var nullable = false;
+    if (std.mem.startsWith(u8, inner, "option<") and std.mem.endsWith(u8, inner, ">")) {
+        inner = std.mem.trim(u8, inner["option<".len .. inner.len - 1], " \t");
+        nullable = true;
+    } else if (std.mem.startsWith(u8, inner, "none |")) {
+        // SurrealDB 4.x 的 `INFO FOR TABLE` 把 `option<T>` 规范化成 `none | T`
+        inner = std.mem.trim(u8, inner["none |".len..], " \t");
+        nullable = true;
+    }
+
+    var dt: DataType = .string;
+    var length: i32 = 0;
+    if (std.mem.eql(u8, inner, "bool")) {
+        dt = .boolean;
+    } else if (std.mem.eql(u8, inner, "int")) {
+        dt = .int64;
+    } else if (std.mem.eql(u8, inner, "float")) {
+        dt = .double;
+    } else if (std.mem.eql(u8, inner, "decimal")) {
+        dt = .decimal;
+    } else if (std.mem.eql(u8, inner, "string") or std.mem.eql(u8, inner, "uuid")) {
+        dt = .string;
+    } else if (std.mem.eql(u8, inner, "datetime")) {
+        dt = .datetime;
+    } else if (std.mem.eql(u8, inner, "bytes")) {
+        dt = .binary;
+    } else if (std.mem.eql(u8, inner, "object")) {
+        dt = .json;
+    } else if (std.mem.startsWith(u8, inner, "array<float")) {
+        // `array<float, N>`：N 即向量维度
+        dt = .vector;
+        var parts = std.mem.splitScalar(u8, inner, ',');
+        _ = parts.next();
+        if (parts.next()) |part| {
+            const num = std.mem.trim(u8, part, " \t>");
+            length = std.fmt.parseInt(i32, num, 10) catch 0;
+        }
+    }
+
+    return .{
+        .name = try a.dupe(u8, name),
+        .data_type = dt,
+        .raw_type = try a.dupe(u8, ty),
+        .length = length,
+        // `INFO` 里函数名会被反引号包起来：``DEFAULT `sequence`::nextval('sq')``
+        .identity = std.mem.indexOf(u8, define, "nextval(") != null,
+        .nullable = nullable,
+    };
+}
+
+/// 取 `DEFINE …` 文本里某个子句（如 `TYPE `）的值：到下一个子句关键字为止。
+fn defineClause(define: []const u8, key: []const u8) ?[]const u8 {
+    const pos = std.mem.indexOf(u8, define, key) orelse return null;
+    const rest = define[pos + key.len ..];
+    var end = rest.len;
+    const kws = [_][]const u8{
+        " DEFAULT ", " VALUE ",     " ASSERT ",   " PERMISSIONS ", " READONLY",
+        " REFERENCE", " FLEXIBLE",  " COMMENT ",  " UNIQUE",       " HNSW ",
+        " FULLTEXT ", " SEARCH ",   " FIELDS ",
+    };
+    for (kws) |kw| {
+        if (std.mem.indexOf(u8, rest, kw)) |p| {
+            if (p < end) end = p;
+        }
+    }
+    const value = std.mem.trim(u8, rest[0..end], " \t");
+    return if (value.len == 0) null else value;
+}
+
+/// `INFO FOR TABLE` 行的 `indexes` → 索引目录。
+fn surrealIndexesOf(a: std.mem.Allocator, row: Row) ![]const Index {
+    var idxs: std.ArrayList(Index) = .empty;
+    const json = valueText(row.get("indexes")) orelse return &.{};
+    const parsed = std.json.parseFromSlice(std.json.Value, a, json, .{}) catch return &.{};
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return &.{},
+    };
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = obj.iterator();
+    while (it.next()) |kv| try names.append(a, kv.key_ptr.*);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+
+    for (names.items) |name| {
+        const define = switch (obj.get(name) orelse continue) {
+            .string => |t| t,
+            else => continue,
+        };
+        const method: IndexMethod = if (std.mem.indexOf(u8, define, " HNSW ") != null)
+            .hnsw
+        else if (std.mem.indexOf(u8, define, " FULLTEXT ") != null)
+            .fulltext
+        else
+            .btree;
+
+        var cols: std.ArrayList([]const u8) = .empty;
+        if (defineClause(define, "FIELDS ")) |fields| {
+            var parts = std.mem.splitScalar(u8, fields, ',');
+            while (parts.next()) |raw| {
+                const c = std.mem.trim(u8, raw, " \t`");
+                if (c.len > 0) try cols.append(a, try a.dupe(u8, c));
+            }
+        }
+
+        var metric: []const u8 = "";
+        if (defineClause(define, "DIST ")) |d| metric = std.mem.trim(u8, d, " \t");
+        var m: ?i32 = null;
+        if (defineClause(define, " M ")) |v| m = std.fmt.parseInt(i32, std.mem.trim(u8, v, " \t"), 10) catch null;
+        var efc: ?i32 = null;
+        if (defineClause(define, "EFC ")) |v| efc = std.fmt.parseInt(i32, std.mem.trim(u8, v, " \t"), 10) catch null;
+
+        try idxs.append(a, .{
+            .name = try a.dupe(u8, name),
+            .unique = std.mem.indexOf(u8, define, " UNIQUE") != null,
+            .columns = try cols.toOwnedSlice(a),
+            .method = method,
+            .metric = metric,
+            .m = m,
+            .ef_construction = efc,
+        });
+    }
+    return idxs.toOwnedSlice(a);
 }
 
 fn wanted(opts: Options, name: []const u8) bool {

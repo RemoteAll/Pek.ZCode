@@ -18,6 +18,7 @@ const tds = @import("zzig").tds;
 const tdengine = @import("zzig").tdengine;
 const influxdb = @import("zzig").influxdb;
 const clickhouse = @import("zzig").clickhouse;
+const surreal = @import("zzig").surreal;
 const mongodb = @import("zzig").mongodb;
 const duckdb = @import("zzig").duckdb;
 const oracle = @import("zzig").oracle;
@@ -208,6 +209,8 @@ pub const Driver = union(enum) {
     influxdb: influxdb.Conn,
     /// ClickHouse：HTTP 8123，SQL 文本直发，`default_format=JSONCompact`
     clickhouse: clickhouse.Conn,
+    /// SurrealDB：HTTP `/sql`，SurrealQL 文本直发（默认 8000）
+    surreal: surreal.Conn,
     /// MongoDB：**文档库**，SQL 路径不适用；用 `Session.mongodbConn()` 走文档 API
     mongodb: mongodb.Conn,
     /// DuckDB：嵌入式，动态加载 `duckdb.dll`
@@ -280,6 +283,7 @@ pub const Session = struct {
             .tdengine => |*conn| conn.deinit(),
             .influxdb => |*conn| conn.deinit(),
             .clickhouse => |*conn| conn.deinit(),
+            .surreal => |*conn| conn.deinit(),
             .mongodb => |*conn| conn.deinit(),
             .duckdb => |*db| db.close(),
             .oracle => |*conn| conn.deinit(),
@@ -535,6 +539,13 @@ pub const Session = struct {
                 };
                 return @intCast(n);
             },
+            .surreal => |*conn| {
+                const n = conn.exec(self.arena.allocator(), sql, params) catch |e| {
+                    std.debug.print("[zcode] SQL 执行失败：{s}\n  SQL: {s}\n  原因: {s}\n", .{ @errorName(e), sql, conn.lastError() });
+                    return e;
+                };
+                return @intCast(n);
+            },
             .mongodb => {
                 // 文档库没有 SQL：不编造一种「看起来能用」的语法（与 C# `MongoDBSession` 同口径）
                 std.debug.print("[zcode] MongoDB 是文档库，不支持 SQL 执行：{s}\n  请用 `Session.mongodbConn()` 走文档 API（insert/find/update/delete）\n", .{sql[0..@min(sql.len, 120)]});
@@ -682,6 +693,16 @@ pub const Session = struct {
                     .ok => &.{},
                 };
             },
+            .surreal => |*conn| {
+                const r = conn.queryAlloc(self.arena.allocator(), sql, params) catch |e| {
+                    std.debug.print("[zcode] 查询失败：{s}\n  SQL: {s}\n  原因: {s}\n", .{ @errorName(e), sql, conn.lastError() });
+                    return e;
+                };
+                return switch (r) {
+                    .rows => |rows| rows.rows,
+                    .ok => &.{},
+                };
+            },
             .mongodb => {
                 std.debug.print("[zcode] MongoDB 是文档库，不支持 SQL 查询：{s}\n  请用 `Session.mongodbConn()` 走 `findAlloc`\n", .{sql[0..@min(sql.len, 120)]});
                 return error.Unsupported;
@@ -733,6 +754,8 @@ pub const Session = struct {
             .tdengine => 0,
             .influxdb => 0,
             .clickhouse => 0,
+            // SurrealDB 无自增列语义（`DEFINE SEQUENCE` 才是）
+            .surreal => 0,
             .mongodb => 0,
             .duckdb => |*db| db.lastInsertId(),
             // Oracle 没有自增列（用 `SEQ_{表名}.CURRVAL` 或 `RETURNING`）
@@ -751,6 +774,7 @@ pub const Session = struct {
             .tdengine => |*conn| conn.lastError(),
             .influxdb => |*conn| conn.lastError(),
             .clickhouse => |*conn| conn.lastError(),
+            .surreal => |*conn| conn.lastError(),
             .mongodb => |*conn| conn.lastError(),
             .duckdb => |*db| db.lastError(),
             .oracle => |*conn| conn.lastError(),
@@ -769,6 +793,7 @@ pub const Session = struct {
             .tdengine => error.Unsupported,
             .influxdb => error.Unsupported,
             .clickhouse => error.Unsupported,
+            .surreal => error.Unsupported,
             .mongodb => error.Unsupported,
             .duckdb => error.Unsupported,
             .oracle => error.Unsupported,
@@ -788,7 +813,7 @@ pub const Session = struct {
                 );
                 return e;
             },
-            .sqlite, .postgres, .sqlserver, .tdengine, .influxdb, .clickhouse, .mongodb, .duckdb, .oracle, .odbc => error.Unsupported,
+            .sqlite, .postgres, .sqlserver, .tdengine, .influxdb, .clickhouse, .surreal, .mongodb, .duckdb, .oracle, .odbc => error.Unsupported,
         };
     }
 

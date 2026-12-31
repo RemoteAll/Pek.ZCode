@@ -24,7 +24,7 @@ const all_kinds = [_]DatabaseKind{
     .sqlite,   .mysql,    .sqlserver, .postgresql, .kingbase, .highgo,
     .vastbase, .oracle,   .duckdb,    .clickhouse, .tdengine, .influxdb,
     .hana,     .firebird, .db2,       .dameng,     .iris,     .access,
-    .sqlce,    .mongodb,  .nova,
+    .sqlce,    .mongodb,  .nova,      .surreal,
 };
 
 const Gap = struct { kind: DatabaseKind, area: []const u8, detail: []const u8 };
