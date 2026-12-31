@@ -299,6 +299,14 @@ pub const Session = struct {
         };
     }
 
+    /// SurrealDB 连接（供批量写入走原生 WS `insert` RPC 等快路用）。
+    pub fn surrealConn(self: *Session) ?*surreal.Conn {
+        return switch (self.driver) {
+            .surreal => |*conn| conn,
+            else => null,
+        };
+    }
+
     /// 取一个已重置的缓存语句（SQLite）。返回 null 表示该会话不走缓存
     /// （MySQL，或缓存已满）。
     ///

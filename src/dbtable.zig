@@ -561,6 +561,39 @@ pub const TableRef = struct {
         if (param_limit > 0 and param_limit < per_batch) per_batch = param_limit;
         if (per_batch == 0) per_batch = 1;
 
+        // SurrealDB：**原生批量插入**（WS `insert` RPC，JSON 对象数组）。
+        // 实测 `bench_surreal_insert.py`（8000 行）：文本 `INSERT … VALUES` ≈ 2000 行/秒，
+        // RPC `insert` 批 2000 行 ≈ 8784 行/秒（4.4×）。值不能无损 JSON 化（blob / 超精度 decimal）
+        // 或 WS 不可用时，`canInsertRowsNative` 返回 false → 继续走下面的 SQL 文本路径。
+        if (self.kind == .surreal) {
+            if (s.surrealConn()) |conn| {
+                var arena = std.heap.ArenaAllocator.init(self.gpa);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const columns = try a.alloc([]const u8, cols);
+                for (effective_rows[0], 0..) |f, i| columns[i] = f.name;
+                const value_rows = try a.alloc([]const Value, effective_rows.len);
+                for (effective_rows, 0..) |row, ri| {
+                    const vals = try a.alloc(Value, cols);
+                    for (0..cols) |ci| {
+                        vals[ci] = if (ci < row.len) row[ci].value else .null;
+                    }
+                    value_rows[ri] = vals;
+                }
+                if (conn.canInsertRowsNative(columns, value_rows)) {
+                    var native_affected: usize = 0;
+                    var native_start: usize = 0;
+                    while (native_start < value_rows.len) {
+                        const native_end = @min(native_start + per_batch, value_rows.len);
+                        native_affected += try conn.insertRowsNative(a, self.table_name, columns, value_rows[native_start..native_end]);
+                        native_start = native_end;
+                    }
+                    if (native_affected > 0) self.notifyWrite();
+                    return native_affected;
+                }
+            }
+        }
+
         var affected: usize = 0;
         var start: usize = 0;
         while (start < effective_rows.len) {

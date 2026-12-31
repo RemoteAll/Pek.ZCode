@@ -188,6 +188,61 @@ test "SurrealDB：向量列 + HNSW / FULLTEXT 索引" {
     dropTable(&s, "zcode_sr_doc");
 }
 
+test "SurrealDB：原生批量插入（WS insert RPC，1200 行）" {
+    const conn = requireConn() orelse return;
+
+    const a = std.testing.allocator;
+    const m = try zcode.EntityModel.parse(a, model_xml);
+    var dal = zcode.Dal.initWithModel(a, conn, m) catch |e| {
+        std.debug.print("[FAIL] 以 Provider=SurrealDB 连接失败：{s}\n", .{@errorName(e)});
+        return e;
+    };
+    defer dal.deinit();
+
+    var s = try dal.openSession();
+    defer s.deinit();
+
+    dropTable(&s, "zcode_sr_item");
+    _ = try dal.syncSchema(&s);
+
+    const t = try dal.table("SrItem");
+    const Field = zcode.sqlbuild.Field;
+
+    // 1200 行（默认 5000 一批，这里正好 1 批）→ 走原生 WS `insert`（JSON 对象数组）
+    var rows: std.ArrayListUnmanaged([]const Field) = .empty;
+    defer rows.deinit(a);
+    try rows.ensureTotalCapacity(a, 1200);
+    var codes: [1200][12]u8 = undefined;
+    for (0..1200) |i| {
+        const code = try std.fmt.bufPrint(&codes[i], "SR-BI-{d:0>4}", .{i});
+        const row = try a.alloc(Field, 4);
+        row[0] = .{ .name = "Code", .value = .{ .text = code } };
+        row[1] = .{ .name = "Amount", .value = .{ .decimal = try zzig_decimal("12.5") } };
+        row[2] = .{ .name = "CreateTime", .value = .{ .datetime = zcode.DateTime.fromUnixSeconds(1_767_225_600) } };
+        row[3] = .{ .name = "Flag", .value = .{ .boolean = (i % 2 == 0) } };
+        rows.appendAssumeCapacity(row);
+    }
+    defer for (rows.items) |row| a.free(row);
+
+    const affected = try t.insertBatch(&s, rows.items);
+    try std.testing.expectEqual(@as(usize, 1200), affected);
+
+    const rows_now = try s.queryRows("SELECT count() FROM `zcode_sr_item` GROUP ALL", &.{});
+    try std.testing.expectEqual(@as(usize, 1), rows_now.len);
+    try std.testing.expectEqual(@as(i64, 1200), rows_now[0].get("count").?.asI64().?);
+
+    // 值要原样读回（decimal 精度 / datetime / bool）
+    const one = try s.queryRows("SELECT * FROM `zcode_sr_item` WHERE Code = 'SR-BI-0007'", &.{});
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expectEqualStrings("12.5", one[0].get("Amount").?.asText().?);
+    // 7 为奇数 → Flag=false（值类型按 bool 读回；容错：也可能是 0）
+    const flag = one[0].get("Flag").?;
+    try std.testing.expect(flag == .boolean and flag.boolean == false);
+    try std.testing.expect(std.mem.indexOf(u8, one[0].get("CreateTime").?.asText().?, "2026-01-01") != null);
+
+    dropTable(&s, "zcode_sr_item");
+}
+
 fn zzig_decimal(text: []const u8) !zcode.Decimal {
     return zcode.Decimal.parse(text) catch return error.InvalidDecimal;
 }
