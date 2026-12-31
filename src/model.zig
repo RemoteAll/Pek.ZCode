@@ -145,6 +145,9 @@ pub const ColumnMeta = struct {
     column_name: ?[]const u8 = null,
     data_type: DataType,
     raw_type: ?[]const u8 = null,
+    /// 向量元素类型（`VectorType`，仅 `DataType="Vector"` 时生效）：
+    /// `FLOAT32`（缺省）/ `FLOAT16` / `BFLOAT16` / `INT8` / `BINARY`；维度用 `Length`。
+    vector_type: ?[]const u8 = null,
     /// 列长度（字符）。语义（与 C# XCode 一致）：
     /// - `> 0`：显式长度（`varchar(n)`）；
     /// - `0`：**未声明** —— `applyCsharpColumnDefaults` 会按 XCode 默认补成 `50`；
@@ -214,12 +217,61 @@ pub const ColumnMeta = struct {
     }
 };
 
+/// 索引方法/类型（`<Index Type="…">`；缺省 `.btree`）。
+///
+/// `fulltext` / `hnsw` / `ivf` 是 wodenbase 扩展（MySQL 8 没有 HNSW/IVF）；
+pub const IndexMethod = enum {
+    btree,
+    fulltext,
+    hnsw,
+    ivf,
+
+    /// 解析 `Type` 属性（忽略大小写；不认识的返回 null）。
+    pub fn parse(text: []const u8) ?IndexMethod {
+        const t = std.mem.trim(u8, text, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(t, "btree") or std.ascii.eqlIgnoreCase(t, "normal") or std.ascii.eqlIgnoreCase(t, "index")) return .btree;
+        if (std.ascii.eqlIgnoreCase(t, "fulltext") or std.ascii.eqlIgnoreCase(t, "full_text") or std.ascii.eqlIgnoreCase(t, "full text")) return .fulltext;
+        if (std.ascii.eqlIgnoreCase(t, "hnsw")) return .hnsw;
+        if (std.ascii.eqlIgnoreCase(t, "ivf")) return .ivf;
+        return null;
+    }
+
+    /// 模型里的写法（`BTree` / `FullText` / `HNSW` / `IVF`）。
+    pub fn name(self: IndexMethod) []const u8 {
+        return switch (self) {
+            .btree => "BTree",
+            .fulltext => "FullText",
+            .hnsw => "HNSW",
+            .ivf => "IVF",
+        };
+    }
+
+    /// 是否向量索引（HNSW / IVF）。
+    pub fn isVector(self: IndexMethod) bool {
+        return self == .hnsw or self == .ivf;
+    }
+};
+
 pub const IndexMeta = struct {
     name: ?[]const u8 = null,
     columns: []const []const u8 = &.{},
     unique: bool = false,
     /// 表达式索引（MySQL 函数索引 / JSON 多值索引）；与 `columns` 互斥。
     expression: ?[]const u8 = null,
+    /// 索引方法（`Type="FullText"` / `"HNSW"` / `"IVF"`；缺省 B-tree）
+    method: IndexMethod = .btree,
+    /// 部分索引谓词（`Where="Active = 1"`；wodenbase `CREATE INDEX … WHERE …`）
+    where_clause: ?[]const u8 = null,
+    /// 向量索引距离度量（`Metric="Cosine"` / `L2` / `Dot` / `Hamming` / `Jaccard`）
+    metric: ?[]const u8 = null,
+    /// HNSW 图连接数（`M`）
+    m: ?i32 = null,
+    /// HNSW 构建搜索宽度（`EfConstruction`）
+    ef_construction: ?i32 = null,
+    /// IVF 倒排列表数（`Nlist`）
+    nlist: ?i32 = null,
+    /// 向量量化（`Quantization` = `sq8` / `sq4` / `pq` / `bq` / `none`）
+    quantization: ?[]const u8 = null,
 };
 
 pub const TableMeta = struct {
@@ -517,6 +569,14 @@ pub const EntityModel = struct {
                         .columns = idx_cols,
                         .unique = info.unique,
                         .expression = if (info.expression) |e| try a.dupe(u8, e) else null,
+                        // 扩展索引字段（wodenbase）：老实体没这些字段时用 `@hasField` 兜底
+                        .method = if (@hasField(@TypeOf(info), "method")) info.method else .btree,
+                        .where_clause = if (@hasField(@TypeOf(info), "where_clause")) (if (info.where_clause) |w| try a.dupe(u8, w) else null) else null,
+                        .metric = if (@hasField(@TypeOf(info), "metric")) (if (info.metric) |v| try a.dupe(u8, v) else null) else null,
+                        .m = if (@hasField(@TypeOf(info), "m")) info.m else null,
+                        .ef_construction = if (@hasField(@TypeOf(info), "ef_construction")) info.ef_construction else null,
+                        .nlist = if (@hasField(@TypeOf(info), "nlist")) info.nlist else null,
+                        .quantization = if (@hasField(@TypeOf(info), "quantization")) (if (info.quantization) |v| try a.dupe(u8, v) else null) else null,
                     });
                 }
             }
@@ -563,7 +623,11 @@ pub const EntityModel = struct {
                 for (ent_indexes.items) |ei| {
                     var dup = false;
                     for (t.indexes) |xi| {
-                        if (xi.unique == ei.unique and sameColumns(xi.columns, ei.columns)) {
+                        // 方法与「是否有部分谓词」也参与去重：同列不同方法的索引是两条不同索引
+                        if (xi.unique == ei.unique and xi.method == ei.method and
+                            (xi.where_clause != null) == (ei.where_clause != null) and
+                            sameColumns(xi.columns, ei.columns))
+                        {
                             dup = true;
                             break;
                         }
@@ -689,6 +753,7 @@ pub const EntityModel = struct {
                 // 否则再解析会变成 `String` + 无 Length → 被默认成 50，长文本列被截断。
                 try writeAttr(&b, "DataType", if (c.data_type == .string and c.length < 0) "Text" else c.data_type.name());
                 try writeAttr(&b, "RawType", c.raw_type);
+                try writeAttr(&b, "VectorType", c.vector_type);
                 if (c.length > 0) try b.fmt(" Length=\"{d}\"", .{c.length});
                 if (c.precision > 0) try b.fmt(" Precision=\"{d}\"", .{c.precision});
                 if (c.scale > 0) try b.fmt(" Scale=\"{d}\"", .{c.scale});
@@ -727,6 +792,13 @@ pub const EntityModel = struct {
                     }
                     if (idx.unique) try writeAttr(&b, "Unique", "True");
                     try writeAttr(&b, "Expression", idx.expression);
+                    if (idx.method != .btree) try writeAttr(&b, "Type", idx.method.name());
+                    try writeAttr(&b, "Where", idx.where_clause);
+                    try writeAttr(&b, "Metric", idx.metric);
+                    if (idx.m) |v| try b.fmt(" M=\"{d}\"", .{v});
+                    if (idx.ef_construction) |v| try b.fmt(" EfConstruction=\"{d}\"", .{v});
+                    if (idx.nlist) |v| try b.fmt(" Nlist=\"{d}\"", .{v});
+                    try writeAttr(&b, "Quantization", idx.quantization);
                     try b.add(" />\n");
                 }
                 try b.add("      </Indexes>\n");
@@ -837,6 +909,7 @@ fn parseColumn(a: std.mem.Allocator, e: *const zzig.xml.Dom.Element, table_name:
         .column_name = attrString(e, "ColumnName"),
         .data_type = data_type,
         .raw_type = attrString(e, "RawType"),
+        .vector_type = attrString(e, "VectorType"),
         .length = if (unlimited) -1 else declared_len,
         .precision = attrI32(e, "Precision"),
         .scale = attrI32(e, "Scale"),
@@ -862,10 +935,18 @@ fn parseColumn(a: std.mem.Allocator, e: *const zzig.xml.Dom.Element, table_name:
 }
 
 fn parseIndex(a: std.mem.Allocator, e: *const zzig.xml.Dom.Element) !IndexMeta {
+    const method: IndexMethod = if (attrString(e, "Type")) |text| (IndexMethod.parse(text) orelse return error.InvalidModel) else .btree;
     var idx = IndexMeta{
         .name = attrString(e, "Name"),
         .unique = attrBool(e, "Unique"),
         .expression = attrString(e, "Expression"),
+        .method = method,
+        .where_clause = attrString(e, "Where"),
+        .metric = attrString(e, "Metric"),
+        .m = attrOptI32(e, "M"),
+        .ef_construction = attrOptI32(e, "EfConstruction"),
+        .nlist = attrOptI32(e, "Nlist"),
+        .quantization = attrString(e, "Quantization"),
     };
     if (attrString(e, "Columns")) |cols| {
         var list: std.ArrayList([]const u8) = .empty;
@@ -885,11 +966,11 @@ const table_known_attrs = [_][]const u8{
 };
 
 const column_known_attrs = [_][]const u8{
-    "Name",       "ColumnName",   "DataType", "RawType",    "Length",
-    "Precision",  "Scale",        "Identity", "PrimaryKey", "Master",
-    "Nullable",   "DefaultValue", "Type",     "DataScale",  "Map",
-    "ShowIn",     "Model",        "Category", "ItemType",   "UsingCache",
-    "Additional", "Description",
+    "Name",       "ColumnName", "DataType",     "RawType",  "VectorType",
+    "Length",     "Precision",  "Scale",        "Identity", "PrimaryKey",
+    "Master",     "Nullable",   "DefaultValue", "Type",     "DataScale",
+    "Map",        "ShowIn",     "Model",        "Category", "ItemType",
+    "UsingCache", "Additional", "Description",
 };
 
 /// 收集未识别属性（跳过 `xmlns*` 与带前缀的属性）。
@@ -925,6 +1006,11 @@ fn attrBool(e: *const zzig.xml.Dom.Element, name: []const u8) bool {
 fn attrI32(e: *const zzig.xml.Dom.Element, name: []const u8) i32 {
     const v = attrString(e, name) orelse return 0;
     return std.fmt.parseInt(i32, v, 10) catch 0;
+}
+
+fn attrOptI32(e: *const zzig.xml.Dom.Element, name: []const u8) ?i32 {
+    const v = attrString(e, name) orelse return null;
+    return std.fmt.parseInt(i32, v, 10) catch null;
 }
 
 fn textOf(e: *const zzig.xml.Dom.Element) []const u8 {
@@ -1128,6 +1214,69 @@ test "Guid 列：Model.xml 里 DataType=\"Guid\" 能解析（以前直接 error.
     const out = try m.toXmlAlloc(std.testing.allocator);
     defer std.testing.allocator.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "DataType=\"Guid\"") != null);
+}
+
+test "wodenbase：Vector 列与扩展索引（FullText / HNSW / IVF / 部分索引）往返一致" {
+    const xml =
+        \\<EntityModel><Tables>
+        \\<Table Name="WbDoc" TableName="wb_doc"><Columns>
+        \\<Column Name="Id" DataType="Int32" PrimaryKey="True" Identity="True" />
+        \\<Column Name="Body" DataType="Text" Nullable="True" />
+        \\<Column Name="Active" DataType="Int32" />
+        \\<Column Name="Emb" DataType="Vector" Length="4" VectorType="FLOAT16" Nullable="True" />
+        \\</Columns>
+        \\<Indexes>
+        \\<Index Name="ix_ft" Columns="Body" Type="FullText" />
+        \\<Index Name="ix_hnsw" Columns="Emb" Type="HNSW" Metric="Cosine" M="8" EfConstruction="64" Quantization="sq8" />
+        \\<Index Name="ix_ivf" Columns="Emb" Type="IVF" Metric="L2" Nlist="4" />
+        \\<Index Name="ix_partial" Columns="Active" Where="Active = 1" />
+        \\</Indexes></Table>
+        \\</Tables></EntityModel>
+    ;
+    var m = try EntityModel.parse(std.testing.allocator, xml);
+    defer m.deinit();
+
+    const t = &m.tables[0];
+    const emb = t.column("Emb").?;
+    try std.testing.expectEqual(DataType.vector, emb.data_type);
+    try std.testing.expectEqual(@as(i32, 4), emb.length);
+    try std.testing.expectEqualStrings("FLOAT16", emb.vector_type.?);
+
+    try std.testing.expectEqual(IndexMethod.fulltext, t.indexes[0].method);
+    try std.testing.expectEqual(IndexMethod.hnsw, t.indexes[1].method);
+    try std.testing.expectEqualStrings("Cosine", t.indexes[1].metric.?);
+    try std.testing.expectEqual(@as(?i32, 8), t.indexes[1].m);
+    try std.testing.expectEqual(@as(?i32, 64), t.indexes[1].ef_construction);
+    try std.testing.expectEqualStrings("sq8", t.indexes[1].quantization.?);
+    try std.testing.expectEqual(IndexMethod.ivf, t.indexes[2].method);
+    try std.testing.expectEqual(@as(?i32, 4), t.indexes[2].nlist);
+    try std.testing.expectEqual(IndexMethod.btree, t.indexes[3].method);
+    try std.testing.expectEqualStrings("Active = 1", t.indexes[3].where_clause.?);
+
+    // 写出 → 再解析：扩展属性一个不丢
+    const out = try m.toXmlAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "DataType=\"Vector\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "VectorType=\"FLOAT16\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Type=\"HNSW\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Where=\"Active = 1\"") != null);
+
+    var m2 = try EntityModel.parse(std.testing.allocator, out);
+    defer m2.deinit();
+    try std.testing.expectEqual(DataType.vector, m2.tables[0].column("Emb").?.data_type);
+    try std.testing.expectEqual(@as(i32, 4), m2.tables[0].column("Emb").?.length);
+    try std.testing.expectEqualStrings("FLOAT16", m2.tables[0].column("Emb").?.vector_type.?);
+    try std.testing.expectEqual(IndexMethod.hnsw, m2.tables[0].indexes[1].method);
+    try std.testing.expectEqual(@as(?i32, 8), m2.tables[0].indexes[1].m);
+    try std.testing.expectEqualStrings("sq8", m2.tables[0].indexes[1].quantization.?);
+
+    // 不认识的索引 Type 直接报错，不静默当 B-tree
+    const bad = EntityModel.parse(std.testing.allocator,
+        \\<EntityModel><Tables><Table Name="T"><Columns>
+        \\<Column Name="Id" DataType="Int32" PrimaryKey="True" />
+        \\</Columns><Indexes><Index Name="ix_x" Columns="Id" Type="GiST" /></Indexes></Table></Tables></EntityModel>
+    );
+    try std.testing.expectError(error.InvalidModel, bad);
 }
 
 test "视图识别：IsView 与 # 前缀" {

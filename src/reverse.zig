@@ -19,6 +19,8 @@ const DataType = @import("types.zig").DataType;
 const session_mod = @import("session.zig");
 const Session = session_mod.Session;
 const DatabaseKind = @import("dialect.zig").DatabaseKind;
+const IndexMethod = @import("model.zig").IndexMethod;
+const Value = @import("zzig").db.Value;
 
 pub const Options = struct {
     /// `<Option><Namespace>`
@@ -42,12 +44,24 @@ pub const Column = struct {
     identity: bool = false,
     nullable: bool = false,
     description: []const u8 = "",
+    /// 向量元素类型（`vector(4, float16)` 里的 `FLOAT16`；仅 `DataType.vector` 时非空）
+    vector_type: []const u8 = "",
 };
 
 pub const Index = struct {
     name: []const u8 = "",
     unique: bool = false,
     columns: []const []const u8 = &.{},
+    /// 索引方法（wodenbase：`INDEX_TYPE` 的 FULLTEXT / HNSW / IVF）
+    method: IndexMethod = .btree,
+    /// 部分索引谓词（wodenbase `WB_INDEXES.PREDICATE_SQL`）
+    where_clause: []const u8 = "",
+    /// 向量索引参数（wodenbase `WB_VECTOR_INDEXES`）
+    metric: []const u8 = "",
+    m: ?i32 = null,
+    ef_construction: ?i32 = null,
+    nlist: ?i32 = null,
+    quantization: []const u8 = "",
 };
 
 pub const Table = struct {
@@ -93,6 +107,7 @@ pub fn modelXmlAlloc(gpa: std.mem.Allocator, s: *Session, opts: Options) ![]u8 {
             try attr(&b, "ColumnName", c.name);
             try attr(&b, "DataType", c.data_type.name());
             if (c.raw_type.len > 0) try attr(&b, "RawType", c.raw_type);
+            if (c.vector_type.len > 0) try attr(&b, "VectorType", c.vector_type);
             if (c.length > 0) try b.fmt(" Length=\"{d}\"", .{c.length});
             if (c.precision > 0) try b.fmt(" Precision=\"{d}\"", .{c.precision});
             if (c.scale > 0) try b.fmt(" Scale=\"{d}\"", .{c.scale});
@@ -118,6 +133,13 @@ pub fn modelXmlAlloc(gpa: std.mem.Allocator, s: *Session, opts: Options) ![]u8 {
                     try b.add("\"");
                 }
                 if (idx.unique) try attr(&b, "Unique", "True");
+                if (idx.method != .btree) try attr(&b, "Type", idx.method.name());
+                if (idx.where_clause.len > 0) try attr(&b, "Where", idx.where_clause);
+                if (idx.metric.len > 0) try attr(&b, "Metric", idx.metric);
+                if (idx.m) |v| try b.fmt(" M=\"{d}\"", .{v});
+                if (idx.ef_construction) |v| try b.fmt(" EfConstruction=\"{d}\"", .{v});
+                if (idx.nlist) |v| try b.fmt(" Nlist=\"{d}\"", .{v});
+                if (idx.quantization.len > 0) try attr(&b, "Quantization", idx.quantization);
                 try b.add(" />\n");
             }
             try b.add("      </Indexes>\n");
@@ -303,7 +325,11 @@ fn readMySql(a: std.mem.Allocator, s: *Session, opts: Options) ![]Table {
 
         const cols = try mysqlColumns(a, s, name);
         var indexes: []Index = &.{};
-        if (!is_view) indexes = try mysqlIndexes(a, s, name);
+        if (!is_view) {
+            indexes = try mysqlIndexes(a, s, name);
+            // wodenbase 扩展索引信息（谓词 / 向量参数）在 WB_* 视图里；普通 MySQL 查不到 → 静默跳过
+            try enrichWbIndexDetails(a, s, name, indexes);
+        }
 
         try list.append(a, .{
             .name = try a.dupe(u8, name),
@@ -347,6 +373,16 @@ fn mysqlColumns(a: std.mem.Allocator, s: *Session, table: []const u8) ![]Column 
         col.length = intOrZero(row.values[7]);
         col.precision = intOrZero(row.values[8]);
         col.scale = intOrZero(row.values[9]);
+        // 向量列：维度与元素类型只出现在 `COLUMN_TYPE`（`vector(4,float16)`），
+        // `character_maximum_length` 对它是 NULL，所以要自己拆。
+        if (col.data_type == .vector) {
+            if (vectorDimOf(column_type)) |dim| col.length = dim;
+            if (vectorElemOf(column_type)) |elem_raw| {
+                const buf = try a.alloc(u8, elem_raw.len);
+                for (elem_raw, 0..) |ch, i| buf[i] = std.ascii.toUpper(ch);
+                col.vector_type = buf;
+            }
+        }
         try cols.append(a, col);
     }
     return cols.toOwnedSlice(a);
@@ -354,7 +390,7 @@ fn mysqlColumns(a: std.mem.Allocator, s: *Session, table: []const u8) ![]Column 
 
 fn mysqlIndexes(a: std.mem.Allocator, s: *Session, table: []const u8) ![]Index {
     const q =
-        "SELECT index_name, non_unique, column_name FROM information_schema.statistics " ++
+        "SELECT index_name, non_unique, column_name, index_type FROM information_schema.statistics " ++
         "WHERE table_schema = DATABASE() AND table_name = ? ORDER BY index_name, seq_in_index";
     const rows = try s.queryRows(q, &.{.{ .text = table }});
 
@@ -367,28 +403,39 @@ fn mysqlIndexes(a: std.mem.Allocator, s: *Session, table: []const u8) ![]Index {
     var current_name: []const u8 = "";
     var current_cols: std.ArrayList([]const u8) = .empty;
     var current_unique = false;
+    var current_method: IndexMethod = .btree;
 
     // 结果按 index_name 排序，逐行收敛；遇到新名字就落盘上一组
     for (rows) |row| {
         const name = row.values[0].asText() orelse continue;
         const non_unique = row.values[1].asI64() orelse 1;
         const col = row.values[2].asText() orelse continue;
+        const index_type = row.values[3].asText() orelse "";
 
         if (current_name.len > 0 and !std.mem.eql(u8, current_name, name)) {
-            try pushIndex(a, &list, current_name, current_unique, &current_cols);
+            try pushIndex(a, &list, current_name, current_unique, current_method, &current_cols);
         }
         if (current_name.len == 0 or !std.mem.eql(u8, current_name, name)) {
             current_name = try a.dupe(u8, name);
             current_unique = non_unique == 0;
+            // 只有 wodenbase 会出现 HNSW / IVF / FULLTEXT；普通 MySQL 是 BTREE / HASH / FULLTEXT
+            current_method = if (index_type.len > 0) (IndexMethod.parse(index_type) orelse .btree) else .btree;
             current_cols = .empty;
         }
         try current_cols.append(a, try a.dupe(u8, col));
     }
-    if (current_name.len > 0) try pushIndex(a, &list, current_name, current_unique, &current_cols);
+    if (current_name.len > 0) try pushIndex(a, &list, current_name, current_unique, current_method, &current_cols);
     return list.toOwnedSlice(a);
 }
 
-fn pushIndex(a: std.mem.Allocator, list: *std.ArrayList(Index), name: []const u8, unique: bool, cols: *std.ArrayList([]const u8)) !void {
+fn pushIndex(
+    a: std.mem.Allocator,
+    list: *std.ArrayList(Index),
+    name: []const u8,
+    unique: bool,
+    method: IndexMethod,
+    cols: *std.ArrayList([]const u8),
+) !void {
     const owned = try cols.toOwnedSlice(a);
     cols.* = .empty;
     // 主键索引不重复输出（已由列的 PrimaryKey 表达）
@@ -396,7 +443,88 @@ fn pushIndex(a: std.mem.Allocator, list: *std.ArrayList(Index), name: []const u8
         a.free(owned);
         return;
     }
-    try list.append(a, .{ .name = name, .unique = unique, .columns = owned });
+    try list.append(a, .{ .name = name, .unique = unique, .columns = owned, .method = method });
+}
+
+/// 从 wodenbase 的 `WB_INDEXES` / `WB_VECTOR_INDEXES` 补全扩展索引信息。
+///
+/// 这两个视图只有 wodenbase 有；普通 MySQL 查询会报错 → 直接忽略（保持反向工程对 MySQL 兼容）。
+fn enrichWbIndexDetails(a: std.mem.Allocator, s: *Session, table: []const u8, list: []Index) !void {
+    if (list.len == 0) return;
+
+    // 部分索引谓词
+    {
+        const q =
+            "SELECT index_name, COALESCE(predicate_sql, '') FROM information_schema.WB_INDEXES " ++
+            "WHERE table_schema = DATABASE() AND table_name = ?";
+        const rows = s.queryRows(q, &.{.{ .text = table }}) catch return;
+        for (rows) |row| {
+            const name = row.values[0].asText() orelse continue;
+            const pred = row.values[1].asText() orelse "";
+            if (pred.len == 0) continue;
+            for (list) |*idx| {
+                if (std.ascii.eqlIgnoreCase(idx.name, name)) idx.where_clause = try a.dupe(u8, pred);
+            }
+        }
+    }
+
+    // 向量参数（度量 / M / ef_construction / nlist / 量化）
+    {
+        const q =
+            "SELECT index_name, COALESCE(distance_metric, ''), m, ef_construction, " ++
+            "COALESCE(requested_nlist, nlist), COALESCE(quantization, '') " ++
+            "FROM information_schema.WB_VECTOR_INDEXES " ++
+            "WHERE table_schema = DATABASE() AND table_name = ?";
+        const rows = s.queryRows(q, &.{.{ .text = table }}) catch return;
+        for (rows) |row| {
+            const name = row.values[0].asText() orelse continue;
+            const metric = row.values[1].asText() orelse "";
+            const m = optI32(row.values[2]);
+            const ef = optI32(row.values[3]);
+            const nlist = optI32(row.values[4]);
+            const quant = row.values[5].asText() orelse "";
+            for (list) |*idx| {
+                if (!std.ascii.eqlIgnoreCase(idx.name, name)) continue;
+                if (metric.len > 0) idx.metric = try a.dupe(u8, metric);
+                idx.m = m;
+                idx.ef_construction = ef;
+                idx.nlist = nlist;
+                // `none` 是默认值，不写进模型（避免噪音）
+                if (quant.len > 0 and !std.ascii.eqlIgnoreCase(quant, "none")) idx.quantization = try a.dupe(u8, quant);
+            }
+        }
+    }
+}
+
+/// 读一个可空整数列（NULL → null）。
+fn optI32(v: Value) ?i32 {
+    const n = v.asI64() orelse return null;
+    return @intCast(n);
+}
+
+/// `vector(4)` → 4；`vector(4,float16)` → 4；不是向量写法 → null。
+fn vectorDimOf(column_type: []const u8) ?i32 {
+    const t = std.mem.trim(u8, column_type, " \t\r\n");
+    if (!std.ascii.startsWithIgnoreCase(t, "vector(")) return null;
+    const open = std.mem.indexOfScalar(u8, t, '(') orelse return null;
+    const close = std.mem.indexOfScalarPos(u8, t, open, ')') orelse return null;
+    const inner = std.mem.trim(u8, t[open + 1 .. close], " \t");
+    const comma = std.mem.indexOfScalar(u8, inner, ',') orelse inner.len;
+    const dim_text = std.mem.trim(u8, inner[0..comma], " \t");
+    if (dim_text.len == 0) return null;
+    return std.fmt.parseInt(i32, dim_text, 10) catch null;
+}
+
+/// `vector(4,float16)` → "float16"；没有第二段（缺省 FLOAT32）→ null。
+fn vectorElemOf(column_type: []const u8) ?[]const u8 {
+    const t = std.mem.trim(u8, column_type, " \t\r\n");
+    if (!std.ascii.startsWithIgnoreCase(t, "vector(")) return null;
+    const open = std.mem.indexOfScalar(u8, t, '(') orelse return null;
+    const close = std.mem.indexOfScalarPos(u8, t, open, ')') orelse return null;
+    const inner = std.mem.trim(u8, t[open + 1 .. close], " \t");
+    const comma = std.mem.indexOfScalar(u8, inner, ',') orelse return null;
+    const elem = std.mem.trim(u8, inner[comma + 1 ..], " \t");
+    return if (elem.len == 0) null else elem;
 }
 
 fn mysqlDataType(data_type: []const u8, column_type: []const u8) DataType {
@@ -419,6 +547,8 @@ fn mysqlDataType(data_type: []const u8, column_type: []const u8) DataType {
         std.ascii.eqlIgnoreCase(t, "binary") or std.ascii.eqlIgnoreCase(t, "varbinary")) return .binary;
     if (std.ascii.eqlIgnoreCase(t, "json")) return .json;
     if (std.ascii.eqlIgnoreCase(t, "bit")) return .int64;
+    // wodenbase 向量列（DATA_TYPE = 'vector'）
+    if (std.ascii.eqlIgnoreCase(t, "vector")) return .vector;
     return .string;
 }
 

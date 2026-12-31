@@ -348,6 +348,133 @@ pub const TableRef = struct {
         return affected;
     }
 
+    // ── wodenbase 扩展：`INSERT / UPDATE / DELETE ... RETURNING` ─────────────────────
+    //
+    // wodenbase 走 MySQL 协议族，但带 PostgreSQL 18 风格的 DML `RETURNING`：写语句在同一次往返里
+    // 返回写后 / 写前（`OLD.列` / `NEW.列`）的行。普通 MySQL / MariaDB 没有该语法，
+    // 调用会明确报 `error.Unsupported`（不静默退化）。
+
+    /// 拼 ` RETURNING <列…>` 子句（`returning` 为空 = `RETURNING *`；列名按方言引用）。
+    fn returningClause(self: *const TableRef, returning: []const []const u8) ![]u8 {
+        var b = @import("zzig").Buf.init(self.gpa);
+        defer b.deinit();
+        try b.add(" RETURNING ");
+        if (returning.len == 0) {
+            try b.add("*");
+        } else {
+            for (returning, 0..) |col, i| {
+                if (i > 0) try b.add(", ");
+                try self.kind.pushQuoted(&b, col);
+            }
+        }
+        return b.toOwnedSlice();
+    }
+
+    /// 校验服务端支持 DML `RETURNING`（wodenbase 扩展），不支持立刻报错。
+    fn ensureReturning(self: *const TableRef) !void {
+        if (self.kind == .mysql and self.features.wodenbase_returning) return;
+        std.debug.print(
+            "[zcode] RETURNING 需要 wodenbase 服务端（当前方言 {s}，wodenbase_returning={}）；" ++
+                "普通 MySQL / MariaDB 不支持该语法\n",
+            .{ self.kind.name(), self.features.wodenbase_returning },
+        );
+        return error.Unsupported;
+    }
+
+    /// 给已组装的写语句追加 `RETURNING` 后执行，返回归一化后的行。
+    fn executeReturning(
+        self: *const TableRef,
+        s: *Session,
+        base_sql: []const u8,
+        params: []const Value,
+        returning: []const []const u8,
+    ) ![]Row {
+        const clause = try self.returningClause(returning);
+        defer self.gpa.free(clause);
+        const full = try std.fmt.allocPrint(self.gpa, "{s}{s}", .{ base_sql, clause });
+        defer self.gpa.free(full);
+        const raw = s.queryRows(full, params) catch |e| {
+            std.debug.print(
+                "[zcode] RETURNING 写语句执行失败：表 {s}\n  SQL: {s}\n  错误: {s}；{s}\n",
+                .{ self.table_name, full, @errorName(e), s.lastError() },
+            );
+            return e;
+        };
+        self.notifyWrite();
+        return self.normalizeRows(s, raw);
+    }
+
+    /// 仅 wodenbase：`INSERT ... RETURNING` —— 一次往返拿回写入后的行（自增列、默认值、生成列等）。
+    ///
+    /// - `returning` 为空 = `RETURNING *`；
+    /// - 审计列拦截器与 `insert` 一致；写后同样失效缓存；
+    /// - 非 wodenbase 服务端返回 `error.Unsupported`。
+    pub fn insertReturning(
+        self: *const TableRef,
+        s: *Session,
+        fields: []const sqlbuild.Field,
+        returning: []const []const u8,
+    ) ![]Row {
+        try self.ensureWritable();
+        try self.ensureReturning();
+        var effective = fields;
+        var owned: ?[]const sqlbuild.Field = null;
+        if (self.chain) |chain| {
+            if (chain.count() > 0) {
+                effective = try self.applyInterceptors(s, .insert, fields);
+                owned = @constCast(effective);
+            }
+        }
+        defer if (owned) |o| s.gpa.free(o);
+
+        const sql = try sqlbuild.insertWith(self.gpa, self.kind, self.table, self.table_name, effective, .{ .allow_identity = true });
+        defer sql.deinit(self.gpa);
+        return self.executeReturning(s, sql.text, sql.params, returning);
+    }
+
+    /// 仅 wodenbase：`UPDATE ... WHERE ... RETURNING` —— 一次往返拿回被改后的行。
+    ///
+    /// `returning` 为空 = `RETURNING *`；审计列拦截器与 `update` 一致。
+    pub fn updateReturning(
+        self: *const TableRef,
+        s: *Session,
+        sets: []const sqlbuild.Field,
+        filter: ?*const Where,
+        returning: []const []const u8,
+    ) ![]Row {
+        try self.ensureWritable();
+        try self.ensureReturning();
+        var effective = sets;
+        var owned: ?[]const sqlbuild.Field = null;
+        if (self.chain) |chain| {
+            if (chain.count() > 0) {
+                effective = try self.applyInterceptors(s, .update, sets);
+                owned = @constCast(effective);
+            }
+        }
+        defer if (owned) |o| s.gpa.free(o);
+
+        const sql = try sqlbuild.update(self.gpa, self.kind, self.table, self.table_name, effective, filter);
+        defer sql.deinit(self.gpa);
+        return self.executeReturning(s, sql.text, sql.params, returning);
+    }
+
+    /// 仅 wodenbase：`DELETE ... WHERE ... RETURNING` —— 一次往返拿回被删掉的行（`OLD` 镜像）。
+    ///
+    /// `returning` 为空 = `RETURNING *`。
+    pub fn deleteReturning(
+        self: *const TableRef,
+        s: *Session,
+        filter: ?*const Where,
+        returning: []const []const u8,
+    ) ![]Row {
+        try self.ensureWritable();
+        try self.ensureReturning();
+        const sql = try sqlbuild.delete(self.gpa, self.kind, self.table_name, filter);
+        defer sql.deinit(self.gpa);
+        return self.executeReturning(s, sql.text, sql.params, returning);
+    }
+
     /// 计数。
     pub fn count(self: *const TableRef, s: *Session, filter: ?*const Where) !i64 {
         const sql = try sqlbuild.count(self.gpa, self.kind, self.table_name, filter);
@@ -1080,7 +1207,7 @@ fn normalizeValue(arena: std.mem.Allocator, data_type: model.DataType, raw: Valu
         .single, .double => if (raw.asF64()) |v| .{ .float = v } else raw,
         .decimal => if (raw.asDecimal()) |v| .{ .decimal = v } else raw,
         .datetime => if (raw.asDatetime()) |v| .{ .datetime = v } else raw,
-        .string, .json => switch (raw) {
+        .string, .json, .vector => switch (raw) {
             .text => raw,
             .null => raw,
             else => blk: {

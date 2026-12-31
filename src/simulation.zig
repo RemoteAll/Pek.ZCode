@@ -84,6 +84,8 @@ pub const Simulator = struct {
             // GUID 列造真 GUID（不是随机字符串）：造数、导入、对拍都需要能被当成 GUID 校验
             .guid => .{ .text = try @import("zzig").Guid.guidAlloc(arena) },
             .binary, .json => Error.UnsupportedColumn,
+            // 向量列造数需要知道维度/码点，暂不支持（显式报错，不默默造垃圾值）
+            .vector => Error.UnsupportedColumn,
         };
     }
 

@@ -963,6 +963,8 @@ fn typeCodeOf(dt: zcode.DataType) @import("dbtable_packet.zig").TypeCode {
         .guid => .string,
         .binary => .object,
         .json, .string => .string,
+        // 向量在 Zig 侧就是文本 `[x,y,z]`，.NET 侧同口径当 String
+        .vector => .string,
     };
 }
 

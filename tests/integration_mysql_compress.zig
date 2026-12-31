@@ -16,7 +16,7 @@ const model_xml =
     \\    <Columns>
     \\      <Column Name="Id" DataType="Int32" Identity="True" PrimaryKey="True" />
     \\      <Column Name="Code" DataType="String" Length="50" />
-    \\      <Column Name="Body" DataType="String" Nullable="True" />
+    \\      <Column Name="Body" DataType="Text" Nullable="True" />
     \\    </Columns>
     \\  </Table>
     \\</Tables></EntityModel>

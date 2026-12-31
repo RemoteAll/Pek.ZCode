@@ -25,11 +25,11 @@ pub const Article = struct {
         .table_name = "ZCode_Article",
         .fields = &.{
             .{ .name = "Id", .data_type = .int32, .primary_key = true, .identity = true, .description = "编号" },
-            .{ .name = "Title", .data_type = .string, .length = 100, .description = "标题" },
-            .{ .name = "Author", .data_type = .string, .length = 50, .description = "作者" },
+            .{ .name = "Title", .data_type = .string, .nullable = true, .length = 100, .description = "标题" },
+            .{ .name = "Author", .data_type = .string, .nullable = true, .length = 50, .description = "作者" },
             .{ .name = "Score", .data_type = .int32, .description = "评分" },
             .{ .name = "Ok", .data_type = .boolean, .description = "是否有效" },
-            .{ .name = "CreateTime", .data_type = .datetime, .description = "创建时间" },
+            .{ .name = "CreateTime", .data_type = .datetime, .nullable = true, .description = "创建时间" },
         },
     });
 

@@ -67,6 +67,10 @@ pub const DatabaseKind = enum {
         if (eq(t, "sqlce") or eq(t, "sqlce35") or eq(t, "sqlserverce")) return .sqlce;
         if (eq(t, "mongodb") or eq(t, "mongo")) return .mongodb;
         if (eq(t, "novadb") or eq(t, "nova")) return .nova;
+        // WodenBase：MySQL 协议族（反引号 / `?` / AUTO_INCREMENT / LAST_INSERT_ID 同 MySQL），
+        // 方言复用 MySQL；版本串 `8.0.46-wodenbase-…` 会被 ServerVersion 识别为 wodenbase，
+        // 自动打开 RETURNING 等扩展特性（见 Features）。
+        if (eq(t, "wodenbase") or eq(t, "woden") or eq(t, "wb")) return .mysql;
         return null;
     }
 
@@ -285,6 +289,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "text"),
                 // C# `SQLite.cs`：Guid → uniqueidentifier
                 .guid => gpa.dupe(u8, "uniqueidentifier"),
+                .vector => gpa.dupe(u8, "text"),
             },
             .mysql => switch (col.data_type) {
                 .boolean => gpa.dupe(u8, "TINYINT"),
@@ -307,6 +312,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "JSON"),
                 // C# `MySql.cs`：Guid → CHAR(36)
                 .guid => gpa.dupe(u8, "CHAR(36)"),
+                .vector => vectorTypeAlloc(gpa, col),
             },
             .sqlserver => switch (col.data_type) {
                 .boolean => gpa.dupe(u8, "bit"),
@@ -326,6 +332,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "nvarchar(max)"),
                 // C# `SqlServer.cs`：Guid → uniqueidentifier
                 .guid => gpa.dupe(u8, "uniqueidentifier"),
+                .vector => gpa.dupe(u8, "text"),
             },
             .postgresql, .kingbase, .highgo, .vastbase => switch (col.data_type) {
                 .boolean => gpa.dupe(u8, "boolean"),
@@ -344,6 +351,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "jsonb"),
                 // C# `PostgreSQL.cs` / `KingBase.cs` / `HighGo.cs` / `VastBase.cs`：Guid → uuid
                 .guid => gpa.dupe(u8, "uuid"),
+                .vector => gpa.dupe(u8, "text"),
             },
             .oracle => switch (col.data_type) {
                 .boolean => gpa.dupe(u8, "number(1)"),
@@ -363,6 +371,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "clob"),
                 // Oracle 无 Guid：按字符串等价（固定 36 位）
                 .guid => gpa.dupe(u8, "char(36)"),
+                .vector => gpa.dupe(u8, "text"),
             },
             // 达孟（C# `DaMeng.cs` 的 _DataTypes）：Oracle 系语法，占位符 `:n`
             .dameng => switch (col.data_type) {
@@ -386,6 +395,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "TEXT"),
                 // 达孟无 Guid 原生类型 → CHAR(36)
                 .guid => gpa.dupe(u8, "CHAR(36)"),
+                .vector => gpa.dupe(u8, "text"),
             },
             // DB2（C# `DB2.cs`）：数字/字符串走 Oracle 风格类型名，时间只有 DATE
             .db2 => switch (col.data_type) {
@@ -411,6 +421,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "CLOB"),
                 // DB2 无 Guid 原生类型 → CHAR(36)
                 .guid => gpa.dupe(u8, "CHAR(36)"),
+                .vector => gpa.dupe(u8, "text"),
             },
             // Firebird（C# `Firebird.cs`）：无布尔/无 Guid，Bool 用 SMALLINT
             .firebird => switch (col.data_type) {
@@ -434,6 +445,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "BLOB SUB_TYPE TEXT"),
                 // Firebird 无 Guid（C# 注释已写明）→ CHAR(36)
                 .guid => gpa.dupe(u8, "CHAR(36)"),
+                .vector => gpa.dupe(u8, "text"),
             },
             // HANA / IRIS / NovaDb（C# 三份 _DataTypes 几乎一致：MySQL 风格类型名）
             .hana, .iris, .nova => switch (col.data_type) {
@@ -457,6 +469,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "LONGTEXT"),
                 // IRIS 的 C# 映射就是 CHAR(36)；HANA/NovaDb 同口径
                 .guid => gpa.dupe(u8, "CHAR(36)"),
+                .vector => gpa.dupe(u8, "text"),
             },
             // Access / SqlCe（C# 两份：SqlServer 家族类型名，标识符用 []）
             .access => switch (col.data_type) {
@@ -477,6 +490,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "ntext"),
                 // C# `Access.cs`：Guid → uniqueidentifier
                 .guid => gpa.dupe(u8, "uniqueidentifier"),
+                .vector => gpa.dupe(u8, "text"),
             },
             .sqlce => switch (col.data_type) {
                 .boolean => gpa.dupe(u8, "bit"),
@@ -496,6 +510,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "ntext"),
                 // C# `SqlCe.cs`：Guid → uniqueidentifier
                 .guid => gpa.dupe(u8, "uniqueidentifier"),
+                .vector => gpa.dupe(u8, "text"),
             },
             // DuckDB / ClickHouse：C# 侧没有静态类型表（走驱动自己的 schema），
             // 这里按两者的**原生类型名**给出（DuckDB 兼容 PG 类型名，ClickHouse 用 String/Int*）
@@ -517,6 +532,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "JSON"),
                 // DuckDB 有原生 UUID 类型
                 .guid => gpa.dupe(u8, "UUID"),
+                .vector => vectorTypeAlloc(gpa, col),
             },
             .clickhouse => switch (col.data_type) {
                 .boolean => gpa.dupe(u8, "UInt8"),
@@ -536,6 +552,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "String"),
                 // ClickHouse 有原生 UUID 类型
                 .guid => gpa.dupe(u8, "UUID"),
+                .vector => gpa.dupe(u8, "text"),
             },
             // TDengine（C# `Tdengine.cs` 的 _DataTypes）：无布尔以外的复杂类型，时间固定 TIMESTAMP
             .tdengine => switch (col.data_type) {
@@ -555,6 +572,7 @@ pub const DatabaseKind = enum {
                 .json => gpa.dupe(u8, "NCHAR(256)"),
                 // TDengine 只有 NCHAR 能装字符串
                 .guid => gpa.dupe(u8, "NCHAR(36)"),
+                .vector => gpa.dupe(u8, "text"),
             },
             else => error.Unsupported,
         };
@@ -634,6 +652,11 @@ pub const DatabaseKind = enum {
     pub fn createIndexAlloc(self: DatabaseKind, gpa: std.mem.Allocator, table: *const TableMeta, idx: IndexMeta) !?[]u8 {
         if (!self.isImplemented()) return error.Unsupported;
 
+        // wodenbase 扩展索引（FULLTEXT / HNSW / IVF / 部分索引 WHERE）：走单独的 DDL 生成
+        if (idx.method != .btree or trimmedOpt(idx.where_clause) != null) {
+            return try self.createExtensionIndexAlloc(gpa, table, idx);
+        }
+
         if (idx.expression) |expr_raw| {
             const expr = std.mem.trim(u8, expr_raw, " \t\r\n");
             if (expr.len == 0 or self == .sqlserver) return null;
@@ -682,6 +705,91 @@ pub const DatabaseKind = enum {
             }
         }
         try b.add(")");
+        return try b.toOwnedSlice();
+    }
+
+    /// wodenbase 扩展索引 DDL（与 Rust `Pek.RCode` 同口径）：
+    /// - `CREATE FULLTEXT INDEX ix ON t (col)`
+    /// - `CREATE INDEX ix ON t (col) USING HNSW WITH (metric=cosine, m=8, ef_construction=64, quantization=sq8)`
+    /// - `CREATE INDEX ix ON t (col) USING IVF WITH (metric=cosine, nlist=4)`
+    /// - 末尾按需追加 ` WHERE <谓词>`（部分索引）
+    ///
+    /// 只有 MySQL 协议族（wodenbase）吃这套语法；其它方言没有对应能力 → 返回 null，不猜也不硬写。
+    fn createExtensionIndexAlloc(self: DatabaseKind, gpa: std.mem.Allocator, table: *const TableMeta, idx: IndexMeta) !?[]u8 {
+        if (self != .mysql) return null;
+        if (idx.columns.len == 0 or idx.expression != null) return null;
+
+        const index_name = try self.indexNameAlloc(gpa, table, idx);
+        defer gpa.free(index_name);
+
+        var b = Buf.init(gpa);
+        defer b.deinit();
+        // FULLTEXT 是修饰关键字，不能和 UNIQUE 并列
+        if (idx.method == .fulltext) {
+            try b.add("CREATE FULLTEXT INDEX ");
+        } else {
+            try b.add(if (idx.unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
+        }
+        try self.pushQuoted(&b, index_name);
+        try b.add(" ON ");
+        try self.pushQuoted(&b, table.effectiveTableName());
+        try b.add(" (");
+        for (idx.columns, 0..) |column_name, i| {
+            if (i > 0) try b.add(", ");
+            if (table.column(column_name)) |col| {
+                try self.pushQuoted(&b, table.effectiveColumnName(col));
+            } else {
+                try self.pushQuoted(&b, column_name);
+            }
+        }
+        try b.add(")");
+
+        if (idx.method.isVector()) {
+            try b.add(" USING ");
+            try b.add(if (idx.method == .hnsw) "HNSW" else "IVF");
+            var opts = Buf.init(gpa);
+            defer opts.deinit();
+            var first = true;
+
+            if (trimmedOpt(idx.metric)) |metric| {
+                if (!first) try opts.add(", ");
+                first = false;
+                try opts.add("metric=");
+                for (metric) |ch| try opts.addByte(std.ascii.toLower(ch));
+            }
+            if (idx.method == .hnsw) {
+                if (idx.m) |v| {
+                    if (!first) try opts.add(", ");
+                    first = false;
+                    try opts.fmt("m={d}", .{v});
+                }
+                if (idx.ef_construction) |v| {
+                    if (!first) try opts.add(", ");
+                    first = false;
+                    try opts.fmt("ef_construction={d}", .{v});
+                }
+            } else if (idx.nlist) |v| {
+                if (!first) try opts.add(", ");
+                first = false;
+                try opts.fmt("nlist={d}", .{v});
+            }
+            if (trimmedOpt(idx.quantization)) |q| {
+                if (!first) try opts.add(", ");
+                first = false;
+                try opts.add("quantization=");
+                for (q) |ch| try opts.addByte(std.ascii.toLower(ch));
+            }
+            if (opts.slice().len > 0) {
+                try b.add(" WITH (");
+                try b.add(opts.slice());
+                try b.add(")");
+            }
+        }
+
+        if (trimmedOpt(idx.where_clause)) |pred| {
+            try b.add(" WHERE ");
+            try b.add(pred);
+        }
         return try b.toOwnedSlice();
     }
 
@@ -1067,6 +1175,8 @@ pub const ServerVersion = struct {
         sqlite = 4,
         postgresql = 5,
         tdengine = 6,
+        /// wodenbase（MySQL 协议族；版本串形如 `8.0.46-wodenbase-1.2.1-20261230`）
+        wodenbase = 7,
     };
 
     /// 解析服务端版本串。认得的形态（**均来自真库实测**）：
@@ -1131,6 +1241,7 @@ pub const ServerVersion = struct {
             .sqlite => " SQLite",
             .postgresql => " PostgreSQL",
             .tdengine => " TDengine",
+            .wodenbase => " WodenBase",
         };
         return std.fmt.allocPrint(gpa, "{d}.{d}.{d}{s}", .{ self.major, self.minor, self.patch, suffix });
     }
@@ -1144,6 +1255,7 @@ fn indexOfDigit(s: []const u8) ?usize {
 }
 
 fn detectFlavor(raw: []const u8) ServerVersion.Flavor {
+    if (indexOfIgnoreCaseAscii(raw, "wodenbase") != null) return .wodenbase;
     if (indexOfIgnoreCaseAscii(raw, "mariadb") != null) return .mariadb;
     if (indexOfIgnoreCaseAscii(raw, "percona") != null) return .percona;
     if (indexOfIgnoreCaseAscii(raw, "sqlite") != null) return .sqlite;
@@ -1174,6 +1286,10 @@ pub const Features = struct {
     ///
     /// 关掉时回退 `Session.lastInsertId()`（PG 驱动恒 0 = 拿不到 ID）。不是错误，只是少个能力。
     pg_returning: bool = false,
+    /// wodenbase 扩展：`INSERT / UPDATE / DELETE ... RETURNING`（写语句同一次往返返回写后/写前的行）。
+    ///
+    /// 版本串带 `wodenbase` 时为 true；普通 MySQL / MariaDB 没有该语法（恒 false）。
+    wodenbase_returning: bool = false,
 
     /// 最低兼容档：只用各产品**最早在役版本**就有的语法。
     /// 探测失败、或调用方直接 `TableRef.init` 构造句柄时用它。
@@ -1186,6 +1302,8 @@ pub const Features = struct {
             .mysql => {
                 // 行别名：8.0.19+，且 MariaDB 分支不使用（版本号体系完全不同）
                 f.mysql_row_alias = v.flavor != .mariadb and v.atLeast(.{ 8, 0, 19 });
+                // wodenbase 带 PostgreSQL 风格 DML RETURNING
+                f.wodenbase_returning = v.flavor == .wodenbase;
             },
             // 金仓 / 瀚高 / 海量都是 PG 分支，`RETURNING` 自 8.2 起就有，它们的最低在役版本远高于此
             .postgresql, .kingbase, .highgo, .vastbase => {
@@ -1215,6 +1333,8 @@ pub const Features = struct {
         try b.add(if (self.mysql_row_alias) "开" else "关");
         try b.add(" / RETURNING(PG 8.2+)=");
         try b.add(if (self.pg_returning) "开" else "关");
+        try b.add(" / RETURNING(wodenbase)=");
+        try b.add(if (self.wodenbase_returning) "开" else "关");
         return b.toOwnedSlice();
     }
 };
@@ -1309,6 +1429,20 @@ fn columnDefaultSql(gpa: std.mem.Allocator, kind: DatabaseKind, col: ColumnMeta)
 }
 
 /// 该列在 MySQL 里是不是 TEXT/BLOB 系列（建索引必须带前缀长度）。
+/// 向量列类型（wodenbase `VECTOR(n, datatype)`）：维度取自 `Length`、元素类型取自 `VectorType`。
+/// 没用 MySQL 的 `effectiveLength()`（那会把 0 变成 50）——维度必须显式给，缺省不写成 `VECTOR(50)`。
+fn vectorTypeAlloc(gpa: std.mem.Allocator, col: ColumnMeta) ![]u8 {
+    if (col.length <= 0) return gpa.dupe(u8, "vector");
+    const elem = col.vector_type orelse return std.fmt.allocPrint(gpa, "VECTOR({d})", .{col.length});
+    return std.fmt.allocPrint(gpa, "VECTOR({d}, {s})", .{ col.length, elem });
+}
+
+fn trimmedOpt(text: ?[]const u8) ?[]const u8 {
+    const raw = text orelse return null;
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return if (t.len == 0) null else t;
+}
+
 fn mysqlNeedsIndexPrefix(col: ColumnMeta) bool {
     return switch (col.data_type) {
         .string => col.effectiveLength() <= 0 or col.effectiveLength() > 16383,
@@ -1469,6 +1603,67 @@ test "索引生成（SQLite 缺省名）" {
         "CREATE UNIQUE INDEX \"ix_DH_Order_Code\" ON \"DH_Order\" (\"Code\")",
         stmts[1],
     );
+}
+
+test "wodenbase：向量列类型与扩展索引 DDL（FULLTEXT / HNSW / IVF / 部分索引）" {
+    const a = std.testing.allocator;
+
+    // 向量列（wodenbase `VECTOR(n, elem)`）：维度取 `Length`，元素类型取 `VectorType`（缺省不写）
+    const v16 = try DatabaseKind.mysql.fieldTypeAlloc(a, .{ .name = "Emb", .data_type = .vector, .length = 4, .vector_type = "FLOAT16" });
+    defer a.free(v16);
+    try std.testing.expectEqualStrings("VECTOR(4, FLOAT16)", v16);
+
+    const vdef = try DatabaseKind.mysql.fieldTypeAlloc(a, .{ .name = "Emb", .data_type = .vector, .length = 8 });
+    defer a.free(vdef);
+    try std.testing.expectEqualStrings("VECTOR(8)", vdef);
+
+    // 其它方言没有向量类型：退化为文本（不猜、不报错）
+    const vsqlite = try DatabaseKind.sqlite.fieldTypeAlloc(a, .{ .name = "Emb", .data_type = .vector, .length = 4 });
+    defer a.free(vsqlite);
+    try std.testing.expectEqualStrings("text", vsqlite);
+
+    const tbl = TableMeta{
+        .name = "WbDoc",
+        .table_name = "wb_doc",
+        .columns = &[_]ColumnMeta{
+            .{ .name = "Id", .data_type = .int32, .identity = true, .primary_key = true },
+            .{ .name = "Body", .data_type = .string, .length = 200 },
+            .{ .name = "Active", .data_type = .int32 },
+            .{ .name = "Emb", .data_type = .vector, .length = 4, .vector_type = "FLOAT16" },
+        },
+        .indexes = &[_]IndexMeta{
+            .{ .name = "ix_ft", .columns = &.{"Body"}, .method = .fulltext },
+            .{ .name = "ix_hnsw", .columns = &.{"Emb"}, .method = .hnsw, .metric = "Cosine", .m = 8, .ef_construction = 64, .quantization = "sq8" },
+            .{ .name = "ix_ivf", .columns = &.{"Emb"}, .method = .ivf, .metric = "L2", .nlist = 4 },
+            .{ .name = "ix_partial", .columns = &.{"Active"}, .where_clause = "Active = 1" },
+        },
+    };
+
+    const ft = (try DatabaseKind.mysql.createIndexAlloc(a, &tbl, tbl.indexes[0])).?;
+    defer a.free(ft);
+    try std.testing.expectEqualStrings("CREATE FULLTEXT INDEX `ix_ft` ON `wb_doc` (`Body`)", ft);
+
+    const hnsw = (try DatabaseKind.mysql.createIndexAlloc(a, &tbl, tbl.indexes[1])).?;
+    defer a.free(hnsw);
+    try std.testing.expectEqualStrings(
+        "CREATE INDEX `ix_hnsw` ON `wb_doc` (`Emb`) USING HNSW WITH (metric=cosine, m=8, ef_construction=64, quantization=sq8)",
+        hnsw,
+    );
+
+    const ivf = (try DatabaseKind.mysql.createIndexAlloc(a, &tbl, tbl.indexes[2])).?;
+    defer a.free(ivf);
+    try std.testing.expectEqualStrings(
+        "CREATE INDEX `ix_ivf` ON `wb_doc` (`Emb`) USING IVF WITH (metric=l2, nlist=4)",
+        ivf,
+    );
+
+    const partial = (try DatabaseKind.mysql.createIndexAlloc(a, &tbl, tbl.indexes[3])).?;
+    defer a.free(partial);
+    try std.testing.expectEqualStrings("CREATE INDEX `ix_partial` ON `wb_doc` (`Active`) WHERE Active = 1", partial);
+
+    // 非 MySQL 家族没有这套语法 → 返回 null（不硬写错语法）
+    try std.testing.expect((try DatabaseKind.sqlite.createIndexAlloc(a, &tbl, tbl.indexes[1])) == null);
+    try std.testing.expect((try DatabaseKind.postgresql.createIndexAlloc(a, &tbl, tbl.indexes[2])) == null);
 }
 
 test "MySQL longtext 索引自动加前缀长度" {
@@ -1811,6 +2006,39 @@ test "服务端版本解析与能力判定（版本矩阵边界）" {
     const desc = try Features.forVersion(.mysql, m8).describeAlloc(a);
     defer a.free(desc);
     try std.testing.expect(std.mem.indexOf(u8, desc, "行别名(MySQL 8.0.19+)=开") != null);
+}
+
+test "wodenbase：Provider 别名、版本串识别与 RETURNING 能力" {
+    const a = std.testing.allocator;
+
+    // provider 别名全部归并到 MySQL 协议族（方言行为同 MySQL）
+    for ([_][]const u8{ "wodenbase", "WodenBase", "woden", "wb" }) |name| {
+        try std.testing.expectEqual(DatabaseKind.mysql, DatabaseKind.fromProvider(name).?);
+    }
+
+    // 真机实测版本串：`8.0.46-wodenbase-1.2.1-20261230`
+    const wb = ServerVersion.parse("8.0.46-wodenbase-1.2.1-20261230").?;
+    try std.testing.expectEqual(@as(u16, 8), wb.major);
+    try std.testing.expectEqual(@as(u16, 0), wb.minor);
+    try std.testing.expectEqual(@as(u16, 46), wb.patch);
+    try std.testing.expectEqual(ServerVersion.Flavor.wodenbase, wb.flavor);
+    const vb = try wb.describeAlloc(a);
+    defer a.free(vb);
+    try std.testing.expectEqualStrings("8.0.46 WodenBase", vb);
+
+    const f_wb = Features.forVersion(.mysql, wb);
+    try std.testing.expect(f_wb.wodenbase_returning);
+    try std.testing.expect(f_wb.mysql_row_alias);
+    // 普通 MySQL 不开 wodenbase 扩展
+    const m8 = ServerVersion.parse("8.0.46").?;
+    try std.testing.expect(!Features.forVersion(.mysql, m8).wodenbase_returning);
+    // 非 MySQL 方言不开
+    try std.testing.expect(!Features.forVersion(.sqlite, wb).wodenbase_returning);
+
+    // 摘要里看得到开关
+    const fdesc = try f_wb.describeAlloc(a);
+    defer a.free(fdesc);
+    try std.testing.expect(std.mem.indexOf(u8, fdesc, "RETURNING(wodenbase)=开") != null);
 }
 
 test "直接执行 SQL：`?` 按方言改写成 $n / @pN / :n，字符串与注释里的 ? 不动" {

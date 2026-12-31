@@ -42,6 +42,8 @@ pub const ProviderInfo = struct {
 pub const providers = [_]ProviderInfo{
     .{ .label = "SQLite（本地文件，默认）", .provider = "SQLite", .default_port = 0, .server_based = false },
     .{ .label = "MySQL / MariaDB", .provider = "MySQL", .default_port = 3306, .server_based = true },
+    // WodenBase：MySQL 协议族（方言/驱动复用 MySQL；版本串带 wodenbase 时自动开 RETURNING 等扩展）
+    .{ .label = "WodenBase（MySQL 协议）", .provider = "WodenBase", .default_port = 8738, .server_based = true },
     .{ .label = "PostgreSQL", .provider = "PostgreSQL", .default_port = 5432, .server_based = true },
     .{ .label = "人大金仓 KingBase", .provider = "Kingbase", .default_port = 54321, .server_based = true },
     .{ .label = "瀚高 HighGo", .provider = "HighGo", .default_port = 5866, .server_based = true },

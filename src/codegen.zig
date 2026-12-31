@@ -259,6 +259,14 @@ pub fn generateTableAllocOpt(gpa: std.mem.Allocator, t: *const TableMeta, opts: 
             }
             try b.fmt("}}, .unique = {s}", .{if (idx.unique) "true" else "false"});
             if (idx.expression) |e| try b.fmt(", .expression = \"{s}\"", .{e});
+            // 扩展索引（wodenbase）：方法 / 谓词 / 向量参数原样带进实体，合并回模型时不丢
+            if (idx.method != .btree) try b.fmt(", .method = .{s}", .{@tagName(idx.method)});
+            if (idx.where_clause) |w| try b.fmt(", .where_clause = \"{s}\"", .{w});
+            if (idx.metric) |v| try b.fmt(", .metric = \"{s}\"", .{v});
+            if (idx.m) |v| try b.fmt(", .m = {d}", .{v});
+            if (idx.ef_construction) |v| try b.fmt(", .ef_construction = {d}", .{v});
+            if (idx.nlist) |v| try b.fmt(", .nlist = {d}", .{v});
+            if (idx.quantization) |v| try b.fmt(", .quantization = \"{s}\"", .{v});
             try b.add(" },\n");
         }
         try b.add("    };\n\n");
@@ -479,7 +487,7 @@ fn zigType(dt: DataType) []const u8 {
         .single => "f32",
         .double => "f64",
         .decimal => "zcode.Decimal",
-        .string, .json => "[]const u8",
+        .string, .json, .vector => "[]const u8",
         .datetime => "zcode.DateTime",
         .binary => "[]const u8",
         // GUID 用 36 位字符表示（不引入单独的 Guid 类型）
@@ -493,7 +501,7 @@ fn defaultInit(dt: DataType) []const u8 {
         .byte, .int16, .int32, .int64 => " = 0",
         .single, .double => " = 0",
         .decimal => " = .{ .mantissa = 0, .scale = 0 }",
-        .string, .json, .binary => " = \"\"",
+        .string, .json, .binary, .vector => " = \"\"",
         .datetime => " = .{}",
         .guid => " = \"\"",
     };
@@ -507,7 +515,7 @@ fn addValueExpr(b: *zzig.Buf, dt: DataType, name: []const u8) !void {
         .double => try b.fmt(".{{ .float = self.@\"{s}\" }}", .{name}),
         .decimal => try b.fmt(".{{ .decimal = self.@\"{s}\" }}", .{name}),
         .datetime => try b.fmt(".{{ .datetime = self.@\"{s}\" }}", .{name}),
-        .string, .json => try b.fmt(".{{ .text = self.@\"{s}\" }}", .{name}),
+        .string, .json, .vector => try b.fmt(".{{ .text = self.@\"{s}\" }}", .{name}),
         .binary => try b.fmt(".{{ .blob = self.@\"{s}\" }}", .{name}),
         .guid => try b.fmt(".{{ .text = self.@\"{s}\" }}", .{name}),
     }
@@ -524,7 +532,7 @@ fn addAssignStmt(b: *zzig.Buf, dt: DataType, name: []const u8) !void {
         .double => try b.fmt("self.@\"{s}\" = v.asF64() orelse 0;", .{name}),
         .decimal => try b.fmt("self.@\"{s}\" = v.asDecimal() orelse .{{ .mantissa = 0, .scale = 0 }};", .{name}),
         .datetime => try b.fmt("self.@\"{s}\" = v.asDatetime() orelse .{{}};", .{name}),
-        .string, .json => try b.fmt("switch (v) {{ .text => |t| self.@\"{s}\" = t, .null => self.@\"{s}\" = \"\", else => {{}} }}", .{ name, name }),
+        .string, .json, .vector => try b.fmt("switch (v) {{ .text => |t| self.@\"{s}\" = t, .null => self.@\"{s}\" = \"\", else => {{}} }}", .{ name, name }),
         .binary => try b.fmt("switch (v) {{ .blob => |b| self.@\"{s}\" = b, .null => self.@\"{s}\" = \"\", else => {{}} }}", .{ name, name }),
         .guid => try b.fmt("switch (v) {{ .text => |t| self.@\"{s}\" = t, .null => self.@\"{s}\" = \"\", else => {{}} }}", .{ name, name }),
     }
@@ -536,6 +544,16 @@ pub const IndexInfo = struct {
     columns: []const []const u8 = &.{},
     unique: bool = false,
     expression: ?[]const u8 = null,
+    /// 索引方法（wodenbase 扩展：`FullText` / `HNSW` / `IVF`；缺省 B-tree）
+    method: model.IndexMethod = .btree,
+    /// 部分索引谓词（wodenbase `CREATE INDEX … WHERE …`）
+    where_clause: ?[]const u8 = null,
+    /// 向量索引参数（wodenbase）
+    metric: ?[]const u8 = null,
+    m: ?i32 = null,
+    ef_construction: ?i32 = null,
+    nlist: ?i32 = null,
+    quantization: ?[]const u8 = null,
 };
 
 /// 文件名安全化（保留 ASCII 字母数字与 `_`，其余换 `_`）。

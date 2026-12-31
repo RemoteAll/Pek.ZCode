@@ -9,3 +9,6 @@ pub const ArticleBiz = @import("Article.biz.zig");
 
 /// 全部实体（用 `inline for (all) |T|` 编译期逐个处理）
 pub const all = .{Article};
+
+/// 全部业务扩展模块（`inline for (all_biz) |B|` 收集测试 / 批量处理）
+pub const all_biz = .{ArticleBiz};

@@ -212,6 +212,8 @@ fn appendCsharpType(a: std.mem.Allocator, out: *std.ArrayList(u8), col: *const m
         .binary => try out.appendSlice(a, "Byte[]"),
         .json => try out.appendSlice(a, "String"),
         .guid => try out.appendSlice(a, "Guid"),
+        // C# 侧无向量类型：按 JSON 同口径当文本（`[x,y,z]`）
+        .vector => try out.appendSlice(a, "String"),
         .string => {
             // C# 口径：只有 String 在 Nullable 开关打开且列可空时才加 `?`
             if (opts.nullable_string and col.nullable) {

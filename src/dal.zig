@@ -1982,6 +1982,12 @@ pub const Dal = struct {
         for (specs) |e| {
             if (e.columns.len == 0) continue;
             if (!indexHasColumn(e.columns, col_name)) continue;
+            // 扩展索引（FULLTEXT / HNSW / IVF / 部分索引）：这里只能记下「列 + 唯一性」，
+            // 重建会丢掉方法与向量参数 → 干脆不挪走（改列若因此失败，错误照实抛给调用方）。
+            if (e.method != .btree or e.where_clause) {
+                std.debug.print("[upgrade] 索引 {s}.{s} 是扩展索引（{s}），改列前不自动删除（重建会丢方法/参数）\n", .{ t.name, e.name, e.method.name() });
+                continue;
+            }
             var rep = SchemaReport{};
             self.dropIndexByName(s, t, e.name, true, &rep) catch |err| {
                 std.debug.print("[upgrade] 删索引失败：{s}.{s}（{s}）\n", .{ t.name, e.name, @errorName(err) });
@@ -2279,6 +2285,38 @@ pub const Dal = struct {
                 const idx_name = try self.opts.provider.indexNameAlloc(self.gpa, t, idx);
                 defer self.gpa.free(idx_name);
 
+                // wodenbase 扩展索引（全文 / 向量 / 部分索引）：语义不止「同列」，按**名字 + 方法**判存在；
+                // 同名但方法（或是否有部分谓词）不同 → 先删再建（对齐 Rust `Pek.RCode::sync_table_indexes`）。
+                if (idx.method != .btree or idx.where_clause != null) {
+                    var satisfied = false;
+                    var stale_name: ?[]const u8 = null;
+                    if (specs) |list| {
+                        for (list) |e| {
+                            if (!std.ascii.eqlIgnoreCase(e.name, idx_name)) continue;
+                            if (e.method == idx.method and e.where_clause == (idx.where_clause != null)) {
+                                satisfied = true;
+                            } else {
+                                stale_name = e.name;
+                            }
+                            break;
+                        }
+                    } else if (try indexExists(s, self.opts.provider, idx_name)) {
+                        satisfied = true; // 读不到方法/谓词的方言：回退按名字
+                    }
+                    if (satisfied) continue;
+                    if (stale_name) |old_name| {
+                        try self.dropIndexByName(s, t, old_name, execute_ddl, &report);
+                    }
+                    if (execute_ddl) {
+                        self.execIndexDdl(s, idx_sql, t.effectiveTableName()) catch |e| {
+                            std.debug.print("[sync_schema] 建索引失败：{s}.{s}\n  SQL: {s}\n  错误: {s}\n", .{ t.name, idx_name, idx_sql, s.lastError() });
+                            return e;
+                        };
+                    }
+                    report.indexes_created += 1;
+                    continue;
+                }
+
                 // 表达式索引读不回列（information_schema 里为 NULL）→ 只能按名字判存在
                 if (idx.expression != null) {
                     if (try indexExists(s, self.opts.provider, idx_name)) continue;
@@ -2437,13 +2475,18 @@ pub const Dal = struct {
                 const in_model = blk: {
                     for (t.indexes) |idx| {
                         if (idx.expression != null) continue;
+                        // 方法必须一致：模型里的 HNSW 索引不代表库里同列的 BTree 索引「在模型里」，
+                        // 反之亦然（否则会把迁移/重建的索引误删）。
+                        if (idx.method != e.method) continue;
+                        if (idx.method != .btree and (idx.where_clause != null) != e.where_clause) continue;
                         if (sameIndexColumns(idx.columns, e.columns)) break :blk true;
                     }
                     break :blk false;
                 };
                 var redundant = false;
-                if (!e.unique) {
+                if (!e.unique and e.method == .btree and !e.where_clause) {
                     for (list) |o| {
+                        if (o.method != .btree or o.where_clause) continue;
                         if (o.unique and o.columns.len > 0 and sameIndexColumns(o.columns, e.columns)) {
                             redundant = true;
                             break;
@@ -2885,6 +2928,10 @@ const ExistingIndex = struct {
     unique: bool,
     /// 列名（按索引内顺序）。空 = 读不到列（表达式索引），调用方必须保守跳过。
     columns: []const []const u8,
+    /// 索引方法（wodenbase 扩展：FULLTEXT / HNSW / IVF；其余库恒 `.btree`）
+    method: model.IndexMethod = .btree,
+    /// 是否有部分索引谓词（wodenbase `WB_INDEXES.PREDICATE_SQL` 非空）
+    where_clause: bool = false,
 };
 
 fn freeIndexSpecs(gpa: std.mem.Allocator, specs: []ExistingIndex) void {
@@ -2911,6 +2958,8 @@ fn sameIndexColumns(a: []const []const u8, b: []const []const u8) bool {
 fn indexSatisfiedBy(specs: []const ExistingIndex, columns: []const []const u8, want_unique: bool) bool {
     for (specs) |e| {
         if (e.columns.len == 0) continue; // 表达式索引读不回列
+        // 扩展索引（FULLTEXT / HNSW / IVF / 部分索引）不能当成普通 B-tree 列索引满足
+        if (e.method != .btree or e.where_clause) continue;
         if (!sameIndexColumns(e.columns, columns)) continue;
         if (!want_unique or e.unique) return true;
     }
@@ -2923,6 +2972,20 @@ fn appendIndexSpec(
     name: []const u8,
     unique: bool,
     column: ?[]const u8,
+) !void {
+    return appendIndexSpecEx(list, gpa, name, unique, column, .btree, false);
+}
+
+/// 同 [`appendIndexSpec`]，额外带上索引方法（wodenbase FULLTEXT / HNSW / IVF）与是否有部分谓词。
+/// 这两个属性只在该索引第一次建条目时记录（同一索引后续行的值一样）。
+fn appendIndexSpecEx(
+    list: *std.ArrayListUnmanaged(ExistingIndex),
+    gpa: std.mem.Allocator,
+    name: []const u8,
+    unique: bool,
+    column: ?[]const u8,
+    method: model.IndexMethod,
+    where_clause: bool,
 ) !void {
     for (list.items) |*e| {
         if (!std.ascii.eqlIgnoreCase(e.name, name)) continue;
@@ -2951,6 +3014,8 @@ fn appendIndexSpec(
         .name = try gpa.dupe(u8, name),
         .unique = unique,
         .columns = cols,
+        .method = method,
+        .where_clause = where_clause,
     });
 }
 
@@ -3016,16 +3081,49 @@ fn existingIndexSpecs(
         .mysql => {
             // MySQL 8 的 information_schema 列名返回大写，统一按列序号取
             const rows = try s.queryRows(
-                "SELECT index_name, non_unique, seq_in_index, column_name FROM information_schema.statistics " ++
+                "SELECT index_name, non_unique, seq_in_index, column_name, index_type FROM information_schema.statistics " ++
                     "WHERE table_schema = DATABASE() AND table_name = ? ORDER BY index_name, seq_in_index",
                 &.{.{ .text = table_name }},
             );
+            // wodenbase 的部分索引谓词只出现在 `WB_INDEXES`；普通 MySQL 没有该视图 → 静默当作没有
+            var pred_names: std.ArrayList([]const u8) = .empty;
+            defer {
+                for (pred_names.items) |n| gpa.free(n);
+                pred_names.deinit(gpa);
+            }
+            if (s.queryRows(
+                "SELECT index_name FROM information_schema.WB_INDEXES " ++
+                    "WHERE table_schema = DATABASE() AND table_name = ? AND predicate_sql IS NOT NULL",
+                &.{.{ .text = table_name }},
+            )) |wb_rows| {
+                for (wb_rows) |row| {
+                    if (row.values.len == 0) continue;
+                    const nm = row.values[0].asText() orelse continue;
+                    if (nm.len == 0) continue;
+                    try pred_names.append(gpa, try gpa.dupe(u8, nm));
+                }
+            } else |_| {}
+
             for (rows) |row| {
                 if (row.values.len < 4) continue;
                 const nm = row.values[0].asText() orelse continue;
                 if (std.ascii.eqlIgnoreCase(nm, "PRIMARY")) continue;
                 const unique = (row.values[1].asI64() orelse 1) == 0;
-                try appendIndexSpec(&list, gpa, nm, unique, row.values[3].asText());
+                const index_type = if (row.values.len > 4) (row.values[4].asText() orelse "") else "";
+                // 普通 MySQL 的 `HASH` 等其它方法按 BTree 口径管理（比较只看列组合）
+                const method: model.IndexMethod = blk: {
+                    if (index_type.len == 0) break :blk .btree;
+                    const m = model.IndexMethod.parse(index_type) orelse break :blk .btree;
+                    break :blk m;
+                };
+                var has_where = false;
+                for (pred_names.items) |pn| {
+                    if (std.ascii.eqlIgnoreCase(pn, nm)) {
+                        has_where = true;
+                        break;
+                    }
+                }
+                try appendIndexSpecEx(&list, gpa, nm, unique, row.values[3].asText(), method, has_where);
             }
         },
         .sqlserver => {

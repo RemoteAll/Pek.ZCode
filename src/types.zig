@@ -24,13 +24,18 @@ pub const DataType = enum {
     /// 不引入新的 union 分支——各方言的 TEXT/CHAR(36)/uuid 都能装字符串，
     /// 驱动读回来也是文本，多一个 `Value.guid` 只会多一条不必要的转换路径。
     guid,
+    /// 向量（wodenbase `VECTOR(n, datatype)`；与 Rust `Pek.RCode::DataType::Vector` 同名）。
+    ///
+    /// - 维度用 `Length`；元素类型用 `VectorType` 属性（`FLOAT32`/`FLOAT16`/`BFLOAT16`/`INT8`/`BINARY`，缺省 `FLOAT32`）；
+    /// - 值以文本 `[x,y,z]` 往来（与 JSON 同为「文本承载、专用列类型」口径）。
+    vector,
 
     /// 全部类型（遍历/自检用）。
     pub const all = [_]DataType{
         .boolean, .byte,     .int16,  .int32,
         .int64,   .single,   .double, .decimal,
         .string,  .datetime, .binary, .json,
-        .guid,
+        .guid,    .vector,
     };
 
     /// 标准名称（与 Model.xml 中的 `DataType` 属性一致）。
@@ -49,6 +54,7 @@ pub const DataType = enum {
             .binary => "Binary",
             .json => "Json",
             .guid => "Guid",
+            .vector => "Vector",
         };
     }
 
@@ -67,6 +73,7 @@ pub const DataType = enum {
         if (std.ascii.eqlIgnoreCase(t, "datetime") or std.ascii.eqlIgnoreCase(t, "date") or std.ascii.eqlIgnoreCase(t, "timestamp")) return .datetime;
         if (std.ascii.eqlIgnoreCase(t, "binary") or std.ascii.eqlIgnoreCase(t, "byte[]") or std.ascii.eqlIgnoreCase(t, "blob")) return .binary;
         if (std.ascii.eqlIgnoreCase(t, "json") or std.ascii.eqlIgnoreCase(t, "jsonb")) return .json;
+        if (std.ascii.eqlIgnoreCase(t, "vector") or std.ascii.eqlIgnoreCase(t, "embedding")) return .vector;
         // GUID：Model.xml 里写 `DataType="Guid"`（C# 口径）；`uuid` / `uniqueidentifier` 是库侧类型名
         if (std.ascii.eqlIgnoreCase(t, "guid") or std.ascii.eqlIgnoreCase(t, "uuid") or
             std.ascii.eqlIgnoreCase(t, "uniqueidentifier")) return .guid;
@@ -103,6 +110,7 @@ pub const DataType = enum {
             .string, .json => "[]const u8",
             .datetime => "zcode.DateTime",
             .binary => "[]const u8",
+            .vector => "[]const u8",
         };
     }
 };
